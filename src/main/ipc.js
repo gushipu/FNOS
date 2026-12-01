@@ -319,8 +319,15 @@ function register() {
     setTimeout(() => windows.closeTrayMenu(), 50);
     switch (name) {
       case 'toggle-window': {
-        const win = windows.createMain();
+        const win = windows.createPrimary();
         if (!win) return { ok: false, error: '主窗口不可用' };
+        /* 还没配置设备时主界面就是连接界面：此时只负责把它唤到前台，不能把唯一的界面藏起来 */
+        if (!win.isDestroyed() && win === windows.getConnect()) {
+          if (win.isMinimized()) win.restore();
+          win.show();
+          win.focus();
+          return { ok: true };
+        }
         if (win.isVisible() && !win.isMinimized()) {
           win.hide();
         } else {
@@ -352,7 +359,7 @@ function register() {
         return { ok: true };
       default: {
         if (!TRAY_UI_ACTIONS.has(name)) return { ok: false, error: '未知动作' };
-        const win = windows.createMain();
+        const win = windows.createPrimary();
         if (!win) return { ok: false, error: '主窗口不可用' };
         if (win.isMinimized()) win.restore();
         if (!win.isVisible()) win.show();

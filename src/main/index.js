@@ -54,7 +54,7 @@ function openAppLink(link) {
   const base = (target.url || '').replace(/\/+$/, '');
   if (!base) return false;
   const url = base + (link.path || '/v');
-  const win = windows.getMain() || windows.createMain();
+  const win = windows.getMain() || windows.createPrimary();
   if (!win || win.isDestroyed()) return false;
   const fire = () => setTimeout(() => sendToMain('applink:open', { url, name: link.name || '' }), 600);
   if (win.webContents.isLoading()) win.webContents.once('did-finish-load', fire);
@@ -165,8 +165,7 @@ if (!singleInstance) {
 
   app.on('activate', () => {
     if (windows.getMain() || windows.getConnect()) return;
-    if (store.activeServer()) windows.createMain();
-    else windows.createConnect();
+    windows.createPrimary();
   });
 
   app.on('before-quit', () => {

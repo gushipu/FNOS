@@ -133,6 +133,11 @@ function createMain() {
   mainWin.once('ready-to-show', () => {
     if (saved.maximized) mainWin.maximize();
     mainWin.show();
+    /* 主窗口一旦登场就收起连接窗口：避免任何入口（托盘单击、托盘菜单、快捷方式）把「连接界面 + 主界面」同时留在屏幕上 */
+    const pending = getConnect();
+    if (pending && !pending.isDestroyed()) {
+      try { pending.close(); } catch (err) { /* 忽略：连接窗口已在关闭中 */ }
+    }
   });
 
   ['maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen'].forEach((event) => {
@@ -203,7 +208,18 @@ function createConnect(parent) {
     webPreferences: basePrefs()
   });
   connectWin.loadFile(path.join(RENDERER_DIR, 'connect.html'));
-  connectWin.once('ready-to-show', () => connectWin.show());
+  connectWin.once('ready-to-show', () => {
+    connectWin.show();
+    /* 连接界面登场时收起无父子关系的主界面：保证屏幕上只保留一个顶层界面 */
+    const main = getMain();
+    if (main && !main.isDestroyed() && main.isVisible()) {
+      const parent = connectWin.getParentWindow ? connectWin.getParentWindow() : null;
+      /* 有父窗口说明是用户主动从某个界面点开的（例如主界面的「添加设备」），属于有意叠加，不处理 */
+      if (!parent || parent.isDestroyed()) {
+        try { main.hide(); } catch (err) { /* 忽略：主窗口已在隐藏中 */ }
+      }
+    }
+  });
   connectWin.on('closed', () => {
     connectWin = null;
     if (!mainWin && !quitting) {
@@ -211,6 +227,16 @@ function createConnect(parent) {
     }
   });
   return connectWin;
+}
+
+/* 唤起/启动统一入口：有在用设备走主窗口，没有设备走连接窗口。
+   收敛入口后，托盘单击、托盘菜单等位置不会在「尚未配置设备」时凭空多开一个空白主界面，
+   从根上消除「连接界面 + 主界面」两个顶层窗口并存的情况 */
+function createPrimary() {
+  let server = null;
+  try { server = store.activeServer(); } catch (err) { server = null; }
+  if (!server) return createConnect();
+  return createMain();
 }
 
 /* 让已打开的设置窗口切到指定面板；autoCheck 时顺带触发一次检查更新 */
@@ -416,13 +442,25 @@ function hideAll() {
 }
 
 function showAll() {
-  if (!mainWin || mainWin.isDestroyed()) createMain();
+  const main = getMain();
+  const connect = getConnect();
+  /* 锁屏/隐藏期间窗口可能已被销毁：按当前是否已配置设备还原唯一顶层窗口，
+     不再无条件新建主窗口（新安装尚未配置设备时会因此多出一个空白界面） */
+  if (!main && !connect) {
+    const seed = createPrimary();
+    if (seed && !seed.isDestroyed()) {
+      seed.show();
+      seed.focus();
+    }
+    return;
+  }
   for (const win of allWindows()) {
     try { win.show(); } catch (err) { /* ignore */ }
   }
-  if (mainWin && !mainWin.isDestroyed()) {
-    mainWin.show();
-    mainWin.focus();
+  const front = main || connect;
+  if (front && !front.isDestroyed()) {
+    front.show();
+    front.focus();
   }
 }
 
@@ -450,7 +488,7 @@ function ensureTray() {
   /* 左键点图标回到主窗口：先收起可能还开着的菜单，再从最小化状态还原并聚焦 */
   const showMainFromTray = () => {
     closeTrayMenu();
-    const win = createMain();
+    const win = createPrimary();
     if (win.isMinimized && win.isMinimized()) win.restore();
     win.show();
     /* macOS 上 Dock 图标隐藏后应用不是前台应用，需要主动抢一次焦点，窗口才会出现在最前 */
@@ -601,7 +639,7 @@ function bindLockHooks() {
 }
 
 module.exports = {
-  createMain, createConnect, createSettings, createDownloads, createUpdate, createLive,
+  createMain, createConnect, createPrimary, createSettings, createDownloads, createUpdate, createLive,
   createLogs, createApps,
   ensureTray, refreshTray, bindLockHooks, hideAll, showAll,
   openTrayMenuWindow, placeTrayMenu, closeTrayMenu, isTrayMenu,

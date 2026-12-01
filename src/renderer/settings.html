@@ -93,6 +93,15 @@
         <section class="panel" data-panel="devices">
           <h2>设备</h2>
           <p class="panel-desc">管理已保存的飞牛 NAS 地址，默认设备将在启动时自动连接。</p>
+
+          <div class="row">
+            <div class="row-text">
+              <div class="row-title">内网直连</div>
+              <div class="row-desc">用 FN ID 登录时自动检测本机是否在局域网：在内网就走内网地址，不在内网继续用 FN ID，保存的地址始终是 FN ID</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="lanPrefer" /><span></span></label>
+          </div>
+
           <div class="server-list" id="server-list"></div>
           <button class="ghost" id="add-server" type="button">添加设备地址</button>
         </section>

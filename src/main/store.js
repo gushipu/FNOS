@@ -7,6 +7,7 @@ const { app } = require('electron');
 
 const secure = require('./secure');
 const addr = require('./addr');
+const lan = require('./lan');
 const log = require('./logger').create('store');
 
 const DEFAULTS = {
@@ -35,6 +36,9 @@ const DEFAULTS = {
     /* 启动行为 */
     autoStart: false,
     keepLogin: false,
+
+    /* 内网直连：FN ID 设备在本机局域网可达时自动走内网 IP，保存的地址仍是 FN ID */
+    lanPrefer: true,
 
     /* 播放内核 */
     mpvEnabled: true,
@@ -212,6 +216,14 @@ function updateServer(id, patch) {
     const url = normalizeUrl(patch.url);
     if (!url) return { ok: false, error: '地址无效' };
     server.url = url;
+  }
+  /* 内网直连地址：只允许私网地址，空串表示解除绑定；保存的 url（FN ID）不受影响 */
+  if (patch && patch.lanUrl !== undefined) {
+    const lanUrl = patch.lanUrl ? lan.normalizeLan(patch.lanUrl) : '';
+    if (patch.lanUrl && !lanUrl) return { ok: false, error: '内网地址无效：请填写局域网 IP，例如 192.168.1.20:5666' };
+    if (lanUrl) server.lanUrl = lanUrl;
+    else delete server.lanUrl;
+    lan.clearCache(server.id);
   }
   persist();
   return { ok: true, server };

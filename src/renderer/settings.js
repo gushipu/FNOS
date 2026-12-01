@@ -14,6 +14,7 @@ const dom = {
   autoStart: document.getElementById('autoStart'),
   keepLogin: document.getElementById('keepLogin'),
   theme: document.getElementById('theme'),
+  lanPrefer: document.getElementById('lanPrefer'),
   serverList: document.getElementById('server-list'),
   addServer: document.getElementById('add-server'),
   chooseDir: document.getElementById('choose-dir'),
@@ -93,6 +94,8 @@ function applySettings(next) {
     });
   }
   dom.theme.value = settings.theme || 'system';
+  /* 内网直连开关：默认开启，关闭后 FN ID 设备只走 FN Connect */
+  if (dom.lanPrefer) dom.lanPrefer.checked = settings.lanPrefer !== false;
   dom.downloadDir.textContent = settings.downloadDir || '系统默认下载目录';
 }
 
@@ -105,6 +108,7 @@ dom.closeAction.addEventListener('change', () => patch({ closeAction: dom.closeA
 dom.linkMode.addEventListener('change', () => patch({ externalBrowserForLinks: dom.linkMode.value === 'browser' }));
 dom.askDownloadPath.addEventListener('change', () => patch({ askDownloadPath: dom.askDownloadPath.checked }));
 dom.theme.addEventListener('change', () => patch({ theme: dom.theme.value }));
+if (dom.lanPrefer) dom.lanPrefer.addEventListener('change', () => patch({ lanPrefer: dom.lanPrefer.checked }));
 
 dom.chooseDir.addEventListener('click', async () => {
   const result = await api.settings.chooseDownloadDir();
@@ -126,6 +130,17 @@ function makeButton(label, className, onClick) {
   button.textContent = label;
   button.addEventListener('click', onClick);
   return button;
+}
+
+/* 只有 FN ID / FN Connect 域名形式的设备才有内网直连这一层，纯 IP 地址无需处理 */
+function isFnUrl(url) {
+  try {
+    const host = new URL(String(url || '')).hostname.toLowerCase();
+    return host === 'fnos.net' || host.endsWith('.fnos.net')
+      || host === '5ddd.com' || host.endsWith('.5ddd.com');
+  } catch (err) {
+    return false;
+  }
 }
 
 function confirmButton(button, label, action) {
@@ -189,6 +204,50 @@ async function loadServers() {
     main.appendChild(name);
     main.appendChild(url);
     card.appendChild(main);
+
+    /* FN ID 设备：显示内网直连状态，可手动扫描/清除内网地址（保存的地址仍是 FN ID） */
+    if (isFnUrl(server.url)) {
+      const lanRow = document.createElement('div');
+      lanRow.className = 'server-lan';
+
+      const lanText = document.createElement('div');
+      lanText.className = 'server-lan-text';
+      lanText.textContent = server.lanUrl
+        ? `内网直连：${server.lanUrl}（保存地址仍是 FN ID）`
+        : '内网直连：未记录内网地址，在本机局域网内会自动探测';
+
+      const scanBtn = makeButton('检测内网', '', async () => {
+        scanBtn.disabled = true;
+        scanBtn.textContent = '检测中…';
+        const res = await api.net.lanScan();
+        const list = (res && res.list) || [];
+        if (!list.length) {
+          scanBtn.textContent = '未发现设备';
+          setTimeout(() => { scanBtn.disabled = false; scanBtn.textContent = '检测内网'; }, 1800);
+          return;
+        }
+        const bind = await api.net.lanBind({ serverId: server.id, lanUrl: list[0].url });
+        if (bind && bind.ok) {
+          if (typeof toast === 'function') {
+            toast(bind.lanVia ? `已切换内网直连 ${list[0].url}` : `已记录内网地址 ${list[0].url}`);
+          }
+          loadServers();
+          return;
+        }
+        scanBtn.textContent = '设置失败';
+        setTimeout(() => { scanBtn.disabled = false; scanBtn.textContent = '检测内网'; }, 1800);
+      });
+
+      lanRow.appendChild(lanText);
+      lanRow.appendChild(scanBtn);
+      if (server.lanUrl) {
+        lanRow.appendChild(makeButton('清除', '', async () => {
+          await api.net.lanBind({ serverId: server.id, lanUrl: '' });
+          loadServers();
+        }));
+      }
+      card.appendChild(lanRow);
+    }
 
     // NAS 登录账号密码：加密保存在本机，登录页自动填充
     const cred = document.createElement('div');

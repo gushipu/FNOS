@@ -8,6 +8,7 @@ const {
 
 const store = require('./store');
 const addr = require('./addr');
+const lan = require('./lan');
 const windows = require('./windows');
 const tabs = require('./tabs');
 const downloads = require('./downloads');
@@ -71,7 +72,58 @@ function ensureSession(partition) {
   return ses;
 }
 
-function activateServer(server) {
+/* 运行时线路：设备保存的地址不变（FN ID 仍是 FN ID），只有本次加载的目标地址可能改成内网 IP。
+   本机就在内网 -> 走内网 IP；不在内网（探测不通）-> 继续用 FN ID。 */
+async function runtimeServer(server) {
+  if (!server || !server.id) return server;
+  try {
+    const settings = store.getSettings();
+    return await lan.resolve(server, { lanPrefer: settings.lanPrefer !== false });
+  } catch (err) {
+    log.error('内网直连判定失败，回退保存的地址', err && err.message);
+    return server;
+  }
+}
+
+let lanProbeBusy = false;
+
+/* FN ID 设备尚未绑定内网地址时，后台扫一遍本机网段：
+   只发现唯一一台飞牛设备就自动绑定；silent 模式只写记录不热切换（供启动时阻塞等待路复用）。 */
+async function autoBindLan(server, options) {
+  const opts = options || {};
+  if (lanProbeBusy) return null;
+  if (!server || !server.id || !lan.isFnServer(server)) return null;
+  if (server.lanUrl) return server.lanUrl;
+  const settings = store.getSettings();
+  if (settings.lanPrefer === false) return null;
+  lanProbeBusy = true;
+  try {
+    const list = await lan.discover();
+    const verified = list.filter((item) => item.verified);
+    const picks = verified.length ? verified : list;
+    if (picks.length !== 1) return null;
+    const target = picks[0].url;
+    const updated = store.updateServer(server.id, { lanUrl: target });
+    if (!updated || updated.ok === false) return null;
+    log.info(`内网发现飞牛设备，已为「${server.name || server.url}」记录内网地址 ${target}`);
+    broadcast('server:list-changed', store.listServers());
+    if (opts.silent) return target;
+    const active = store.activeServer();
+    if (!active || active.id !== server.id) return target;
+    const runtime = await runtimeServer(active);
+    if (runtime && runtime.lanVia) {
+      broadcast('server:changed', { ...runtime, partition: store.partitionOf(active.id) });
+    }
+    return target;
+  } catch (err) {
+    log.error('内网自动发现失败', err && err.message);
+    return null;
+  } finally {
+    lanProbeBusy = false;
+  }
+}
+
+async function activateServer(server) {
   const win = windows.createMain();
   const connect = windows.getConnect();
   if (connect && !connect.isDestroyed()) {
@@ -83,9 +135,11 @@ function activateServer(server) {
     log.error('切换设备失败：设备信息不完整', JSON.stringify(server && { id: server.id, url: server.url }));
     return win;
   }
+  /* 内网可达就加载内网 IP，否则留在 FN ID；设备保存的地址不受影响 */
+  const runtime = await runtimeServer(server);
   if (win && !win.isDestroyed()) {
     const payload = {
-      ...server,
+      ...runtime,
       partition: store.partitionOf(server.id)
     };
     /* 主窗可能是本轮才创建（从连接窗/设置窗切换设备）：
@@ -101,6 +155,8 @@ function activateServer(server) {
       deliver();
     }
   }
+  /* 尚未记录内网地址的 FN ID 设备，切到前台后在后台探测一次局域网 */
+  autoBindLan(store.findServer(server.id) || server).catch(() => {});
   return win;
 }
 
@@ -146,10 +202,22 @@ function showTabMenu(event, payload) {
 
 function register() {
   /* ---------------- 启动与全局 ---------------- */
-  ipcMain.handle('app:boot', () => {
-    const server = store.activeServer();
+  ipcMain.handle('app:boot', async () => {
+    const stored = store.activeServer();
+    /* FN ID 设备第一次启动且还没记录内网地址时，先花最多 4 秒探测一次局域网：
+       有结果就直接用内网 IP 打开，避免先按 FN ID 加载、随后热切换导致重新登录。 */
+    if (stored && lan.isFnServer(stored) && !stored.lanUrl) {
+      await Promise.race([
+        autoBindLan(stored, { silent: true }).catch(() => null),
+        new Promise((resolve) => { setTimeout(resolve, 4000); })
+      ]);
+    }
+    const current = stored ? (store.findServer(stored.id) || stored) : stored;
+    /* 启动时判定线路：本机在内网就用内网 IP 打开，不在内网继续用 FN ID */
+    const server = current ? await runtimeServer(current) : current;
     const partition = server ? store.partitionOf(server.id) : 'persist:fnos';
     ensureSession(partition);
+    if (current) autoBindLan(current).catch(() => {});
     return {
       platform: process.platform,
       appName: app.getName(),
@@ -405,7 +473,7 @@ function register() {
     }
   });
 
-  ipcMain.handle('server:update', (event, id, patch) => {
+  ipcMain.handle('server:update', async (event, id, patch) => {
     try {
       const payload = id && typeof id === 'object' ? id : { id, patch };
       const targetId = id && typeof id === 'object' ? payload.id : id;
@@ -416,7 +484,8 @@ function register() {
       // 改的若是当前正在使用的设备，必须让界面按新地址重建，否则会停在旧地址上无响应
       const active = store.activeServer();
       if (active && server && server.id && active.id === server.id) {
-        broadcast('server:changed', { ...server, partition: store.partitionOf(server.id) });
+        const runtime = await runtimeServer(active);
+        broadcast('server:changed', { ...runtime, partition: store.partitionOf(server.id) });
       }
       return { ok: true, server };
     } catch (err) {
@@ -455,6 +524,60 @@ function register() {
     const server = store.findServer(id);
     if (!server) return { ok: false };
     return { ok: true, server, partition: store.partitionOf(id) };
+  });
+
+  /* ---------------- 内网直连（FN ID 登录时判断本机是否在内网） ---------------- */
+  ipcMain.handle('server:route', async (event, id) => {
+    const server = id ? store.findServer(id) : store.activeServer();
+    if (!server) return { ok: false, error: '设备不存在' };
+    const runtime = await runtimeServer(server);
+    const settings = store.getSettings();
+    return {
+      ok: true,
+      lanPrefer: settings.lanPrefer !== false,
+      fnUrl: runtime.fnUrl || '',
+      lanUrl: server.lanUrl || '',
+      runtimeUrl: runtime.url || server.url,
+      lanVia: !!runtime.lanVia,
+      routeReason: runtime.routeReason || ''
+    };
+  });
+
+  /* 扫描本机所在网段，供设置页手动选择内网地址 */
+  ipcMain.handle('net:lan-scan', async () => {
+    try {
+      const list = await lan.discover({ force: true });
+      return { ok: true, list };
+    } catch (err) {
+      return { ok: false, error: err.message, list: [] };
+    }
+  });
+
+  /* 绑定/解绑设备的内网地址；保存的地址（FN ID）保持不变 */
+  ipcMain.handle('net:lan-bind', async (event, payload) => {
+    try {
+      const input = payload || {};
+      const server = store.findServer(input.serverId);
+      if (!server) return { ok: false, error: '设备不存在' };
+      const result = store.updateServer(server.id, { lanUrl: input.lanUrl || '' });
+      if (!result || result.ok === false) return result || { ok: false, error: '设置内网地址失败' };
+      const updated = unpackServer(result);
+      broadcast('server:list-changed', store.listServers());
+      let runtime = null;
+      const active = store.activeServer();
+      if (active && active.id === server.id) {
+        runtime = await runtimeServer(active);
+        broadcast('server:changed', { ...runtime, partition: store.partitionOf(active.id) });
+      }
+      return {
+        ok: true,
+        server: updated,
+        lanVia: !!(runtime && runtime.lanVia),
+        runtimeUrl: (runtime && runtime.url) || updated.url
+      };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
   });
 
   /* ---------------- 凭据保险箱 ---------------- */
@@ -515,6 +638,16 @@ function register() {
     const next = store.patchSettings(patch || {});
     if (patch && patch.theme) nativeTheme.themeSource = patch.theme;
     broadcast('settings:changed', next);
+    /* 内网直连开关变化：丢掉旧的探测结果，让当前设备按新策略重新选路 */
+    if (patch && patch.lanPrefer !== undefined) {
+      lan.clearCache();
+      const active = store.activeServer();
+      if (active && active.id) {
+        runtimeServer(active).then((runtime) => {
+          broadcast('server:changed', { ...runtime, partition: store.partitionOf(active.id) });
+        }).catch(() => {});
+      }
+    }
     if (patch && (patch.alwaysUseMpv !== undefined || patch.mpvEnabled !== undefined
       || patch.titlebarMode !== undefined || patch.titlebarHeight !== undefined
       || patch.sniffFallback !== undefined)) pushGuestConfig();
@@ -692,19 +825,32 @@ function register() {
       if (!resolved.ok) return { ok: false, error: resolved.error };
       const server = store.addServer({ ...(input || {}), url: resolved.url });
       if (!server || !server.ok) return { ok: false, error: (server && server.error) || '连接失败' };
-      const partition = store.partitionOf(server.server.id);
+      let record = store.findServer(server.server.id) || server.server;
+      /* FN ID 登录：先判断本机是否与该 NAS 同网段。有内网地址且可达就用内网 IP 登录，
+         否则保持 FN ID；首次使用没记录内网地址时，最多等 4 秒做一次局域网探测。 */
+      if (lan.isFnServer(record) && !record.lanUrl) {
+        await Promise.race([
+          autoBindLan(record, { silent: true }).catch(() => null),
+          new Promise((resolve) => { setTimeout(resolve, 4000); })
+        ]);
+        record = store.findServer(record.id) || record;
+      }
+      const runtime = await runtimeServer(record);
+      const partition = store.partitionOf(record.id);
       ensureSession(partition);
-      store.setActiveServer(server.server.id);
-      activateServer(server.server);
+      store.setActiveServer(record.id);
+      await activateServer(record);
       return {
         ok: true,
-        server: server.server,
+        server: record,
         partition,
         hostKind: resolved.hostKind || '',
         explicitPort: !!resolved.explicitPort,
         defaultPort: !!resolved.defaultPort,
         fnConnect: !!resolved.fnConnect,
-        fnPortBlocked: !!resolved.fnPortBlocked
+        fnPortBlocked: !!resolved.fnPortBlocked,
+        lanVia: !!runtime.lanVia,
+        lanUrl: runtime.lanUrl || ''
       };
     } catch (err) {
       return { ok: false, error: err.message };

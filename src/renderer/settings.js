@@ -205,48 +205,106 @@ async function loadServers() {
     main.appendChild(url);
     card.appendChild(main);
 
-    /* FN ID 设备：显示内网直连状态，可手动扫描/清除内网地址（保存的地址仍是 FN ID） */
+    /* FN ID 设备：显示内网直连状态。扫描结果只作候选，绑定时记录该地址的设备身份（TLS 证书指纹），
+       之后每次直连都按指纹复核；一旦对不上就解绑回退 FN 通道，绝不静默连到局域网里的其他设备。 */
     if (isFnUrl(server.url)) {
       const lanRow = document.createElement('div');
       lanRow.className = 'server-lan';
 
       const lanText = document.createElement('div');
       lanText.className = 'server-lan-text';
+      const fingerprintShort = (server.lanFingerprint || '').slice(0, 12);
       lanText.textContent = server.lanUrl
-        ? `内网直连：${server.lanUrl}（保存地址仍是 FN ID）`
-        : '内网直连：未记录内网地址，在本机局域网内会自动探测';
+        ? `内网直连：${server.lanUrl}${fingerprintShort ? `（设备身份 ${fingerprintShort}…）` : '（明文，无身份记录）'}｜保存地址仍是 FN ID`
+        : '内网直连：未绑定。默认始终走 FN ID，不会自动连接局域网里的其他飞牛设备';
+
+      const statusRow = document.createElement('div');
+      statusRow.className = 'server-lan-status';
+
+      const candidates = document.createElement('div');
+      candidates.className = 'server-lan-candidates';
+
+      const routeText = (reason, lanVia) => {
+        if (lanVia) return '当前线路：内网直连（设备身份已校验）';
+        if (reason === 'lan-disabled') return '当前线路：FN ID（已关闭内网直连）';
+        if (reason === 'lan-offline') return '当前线路：FN ID（内网地址当前不可达）';
+        if (reason === 'lan-identity-mismatch') return '当前线路：FN ID（该地址的设备身份已变化，直连被阻止）';
+        if (reason === 'lan-unconfirmed') return '当前线路：FN ID（绑定缺少身份记录，请重新绑定）';
+        if (reason === 'lan-unbound') return '当前线路：FN ID（未绑定内网地址）';
+        return '当前线路：FN ID';
+      };
+
+      const refreshRoute = async () => {
+        const route = await api.net.route(server.id).catch(() => null);
+        statusRow.textContent = route && route.ok ? routeText(route.routeReason, route.lanVia) : '';
+      };
 
       const scanBtn = makeButton('检测内网', '', async () => {
         scanBtn.disabled = true;
         scanBtn.textContent = '检测中…';
+        candidates.innerHTML = '';
         const res = await api.net.lanScan();
-        const list = (res && res.list) || [];
+        const list = ((res && res.list) || []).filter((item) => item.verified);
+        scanBtn.disabled = false;
+        scanBtn.textContent = '检测内网';
         if (!list.length) {
-          scanBtn.textContent = '未发现设备';
-          setTimeout(() => { scanBtn.disabled = false; scanBtn.textContent = '检测内网'; }, 1800);
+          candidates.textContent = '本机网段未发现飞牛设备';
           return;
         }
-        const bind = await api.net.lanBind({ serverId: server.id, lanUrl: list[0].url });
-        if (bind && bind.ok) {
-          if (typeof toast === 'function') {
-            toast(bind.lanVia ? `已切换内网直连 ${list[0].url}` : `已记录内网地址 ${list[0].url}`);
-          }
-          loadServers();
-          return;
+        candidates.textContent = '';
+        if (list.length > 1) {
+          const tip = document.createElement('div');
+          tip.className = 'server-lan-tip';
+          tip.textContent = '发现多台飞牛设备，请确认哪一台是当前设备，不要随手绑定。';
+          candidates.appendChild(tip);
         }
-        scanBtn.textContent = '设置失败';
-        setTimeout(() => { scanBtn.disabled = false; scanBtn.textContent = '检测内网'; }, 1800);
+        list.forEach((item) => {
+          const row = document.createElement('div');
+          row.className = 'server-lan-candidate';
+          const text = document.createElement('span');
+          const fp = (item.fingerprint || '').slice(0, 12);
+          text.textContent = item.encrypted
+            ? `${item.url}（加密，设备身份 ${fp}…）`
+            : `${item.url}（明文，无法校验身份）`;
+          const use = makeButton('绑定这台', '', async () => {
+            use.disabled = true;
+            const bind = await api.net.lanBind({ serverId: server.id, lanUrl: item.url });
+            if (bind && bind.ok) {
+              if (typeof toast === 'function') toast(`已绑定内网地址 ${item.url}`);
+              loadServers();
+              return;
+            }
+            use.disabled = false;
+            use.textContent = '绑定失败';
+            setTimeout(() => { use.textContent = '绑定这台'; }, 1800);
+          });
+          row.appendChild(text);
+          row.appendChild(use);
+          candidates.appendChild(row);
+        });
       });
 
       lanRow.appendChild(lanText);
+      lanRow.appendChild(statusRow);
       lanRow.appendChild(scanBtn);
       if (server.lanUrl) {
+        lanRow.appendChild(makeButton('复核身份', '', async () => {
+          const res = await api.net.lanVerify({ serverId: server.id });
+          const ok = !!(res && res.ok && res.match);
+          if (typeof toast === 'function') {
+            toast(ok ? '设备身份核验通过' : '设备身份与绑定记录不符，已清除绑定并回退 FN 通道');
+          }
+          if (!ok) await api.net.lanBind({ serverId: server.id, lanUrl: '' });
+          loadServers();
+        }));
         lanRow.appendChild(makeButton('清除', '', async () => {
           await api.net.lanBind({ serverId: server.id, lanUrl: '' });
           loadServers();
         }));
       }
+      lanRow.appendChild(candidates);
       card.appendChild(lanRow);
+      refreshRoute();
     }
 
     // NAS 登录账号密码：加密保存在本机，登录页自动填充

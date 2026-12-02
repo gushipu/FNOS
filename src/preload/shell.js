@@ -58,9 +58,10 @@ contextBridge.exposeInMainWorld('fnos', {
   net: {
     diagnose: (payload) => invoke('net:diagnose', payload),
     openLocalNetwork: () => invoke('net:open-local-network'),
-    /* 内网直连：扫描本机网段 / 绑定内网地址 / 查看当前线路 */
+    /* 内网直连：扫描本机网段 / 绑定内网地址 / 复核已绑定身份 / 查看当前线路 */
     lanScan: () => invoke('net:lan-scan'),
     lanBind: (payload) => invoke('net:lan-bind', payload),
+    lanVerify: (payload) => invoke('net:lan-verify', payload),
     route: (id) => invoke('server:route', id)
   },
 

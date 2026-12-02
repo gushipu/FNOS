@@ -2,6 +2,7 @@
 
 const path = require('node:path');
 const fs = require('node:fs');
+const crypto = require('node:crypto');
 const {
   app, ipcMain, dialog, shell, session, nativeTheme, BrowserWindow, Menu, clipboard, webContents
 } = require('electron');
@@ -87,40 +88,63 @@ async function runtimeServer(server) {
 
 let lanProbeBusy = false;
 
-/* FN ID 设备尚未绑定内网地址时，后台扫一遍本机网段：
-   只发现唯一一台飞牛设备就自动绑定；silent 模式只写记录不热切换（供启动时阻塞等待路复用）。 */
-async function autoBindLan(server, options) {
+/* FN ID 设备尚未绑定内网地址时，后台扫一遍本机网段。
+   3.4.0 起只广播候选、不写设备记录：扫到「一台飞牛」不等于它就是用户填的那个 FN ID，
+   自动绑定会把用户静默连到邻居的 NAS 上。是否直连、连哪台，必须由用户在设置页确认。 */
+async function probeLan(server, options) {
   const opts = options || {};
   if (lanProbeBusy) return null;
   if (!server || !server.id || !lan.isFnServer(server)) return null;
-  if (server.lanUrl) return server.lanUrl;
+  if (server.lanUrl) return null;
   const settings = store.getSettings();
   if (settings.lanPrefer === false) return null;
   lanProbeBusy = true;
   try {
     const list = await lan.discover();
-    const verified = list.filter((item) => item.verified);
-    const picks = verified.length ? verified : list;
-    if (picks.length !== 1) return null;
-    const target = picks[0].url;
-    const updated = store.updateServer(server.id, { lanUrl: target });
-    if (!updated || updated.ok === false) return null;
-    log.info(`内网发现飞牛设备，已为「${server.name || server.url}」记录内网地址 ${target}`);
-    broadcast('server:list-changed', store.listServers());
-    if (opts.silent) return target;
-    const active = store.activeServer();
-    if (!active || active.id !== server.id) return target;
-    const runtime = await runtimeServer(active);
-    if (runtime && runtime.lanVia) {
-      broadcast('server:changed', { ...runtime, partition: store.partitionOf(active.id) });
+    const picks = list.filter((item) => item.verified);
+    if (!picks.length) return null;
+    log.info(`内网发现 ${picks.length} 台飞牛设备，等待用户在设置页确认后再直连`);
+    if (!opts.silent) {
+      broadcast('lan:candidate', {
+        serverId: server.id,
+        serverName: server.name || server.url,
+        list: picks.map((item) => ({
+          url: item.url,
+          label: item.label,
+          protocol: item.protocol,
+          encrypted: item.protocol === 'https',
+          fingerprint: item.fingerprint || ''
+        }))
+      });
     }
-    return target;
+    return picks;
   } catch (err) {
     log.error('内网自动发现失败', err && err.message);
     return null;
   } finally {
     lanProbeBusy = false;
   }
+}
+
+/* 绑定内网地址前先确认这个地址到底是什么设备，并取回它的身份指纹 */
+async function bindLan(server, lanUrl) {
+  const normalized = lan.normalizeLan(lanUrl);
+  if (!normalized) return { ok: false, error: '内网地址无效：请填写局域网 IP，例如 192.168.1.20:5667' };
+  const identity = await lan.identify(normalized);
+  if (!identity || !identity.ok) return { ok: false, error: '该地址当前不可达，请确认设备在线并处于同一局域网' };
+  const updated = store.updateServer(server.id, {
+    lanUrl: normalized,
+    lanFingerprint: identity.fingerprint || ''
+  });
+  if (!updated || updated.ok === false) return { ok: false, error: (updated && updated.error) || '记录内网地址失败' };
+  log.info(`已绑定内网直连「${server.name || server.url}」-> ${normalized}（${identity.encrypted ? 'TLS 已校验' : '明文'}）`);
+  return {
+    ok: true,
+    server: unpackServer(updated),
+    lanUrl: normalized,
+    lanFingerprint: identity.fingerprint || '',
+    encrypted: !!identity.encrypted
+  };
 }
 
 async function activateServer(server) {
@@ -155,8 +179,8 @@ async function activateServer(server) {
       deliver();
     }
   }
-  /* 尚未记录内网地址的 FN ID 设备，切到前台后在后台探测一次局域网 */
-  autoBindLan(store.findServer(server.id) || server).catch(() => {});
+  /* 尚未记录内网地址的 FN ID 设备，切到前台后在后台探测一次局域网，只提示候选 */
+  probeLan(store.findServer(server.id) || server).catch(() => {});
   return win;
 }
 
@@ -200,24 +224,123 @@ function showTabMenu(event, payload) {
   return { ok: true };
 }
 
+/** 从 PEM 证书算 SHA-256 十六进制指纹（与 tls.getPeerCertificate().fingerprint256 同口径） */
+function fingerprintFromPem(pem) {
+  const body = String(pem || '')
+    .replace(/-----BEGIN CERTIFICATE-----/g, '')
+    .replace(/-----END CERTIFICATE-----/g, '')
+    .replace(/\s+/g, '');
+  if (!body) return '';
+  try {
+    return crypto.createHash('sha256').update(Buffer.from(body, 'base64')).digest('hex');
+  } catch (err) {
+    return '';
+  }
+}
+
+/* 找到「该主机:端口」在设备记录里被确认绑定的指纹；没有绑定就返回空串 */
+function lanTrustedFingerprint(hostname, port) {
+  const host = String(hostname || '').toLowerCase();
+  const targetPort = Number(port) || 443;
+  const servers = store.listServers();
+  for (let index = 0; index < servers.length; index += 1) {
+    const item = servers[index];
+    const lanUrl = lan.normalizeLan(item.lanUrl);
+    if (!lanUrl || !item.lanFingerprint) continue;
+    let parsed;
+    try {
+      parsed = new URL(lanUrl);
+    } catch (err) {
+      continue;
+    }
+    if (parsed.protocol !== 'https:') continue;
+    if (String(parsed.hostname || '').toLowerCase() !== host) continue;
+    if ((Number(parsed.port) || 443) !== targetPort) continue;
+    return String(item.lanFingerprint).toLowerCase();
+  }
+  return '';
+}
+
+function originOf(url) {
+  try {
+    return new URL(String(url || '')).origin;
+  } catch (err) {
+    return '';
+  }
+}
+
+/* 内网直连加载失败（证书指纹不符、端口变化、设备已换人）时：
+   解绑该设备的直连地址并立刻回退 FN 通道，绝不停在一个连错来的页面上。 */
+function fallbackFromLan(contents, failedUrl) {
+  const origin = originOf(failedUrl);
+  if (!origin) return false;
+  const servers = store.listServers();
+  const hit = servers.find((item) => item.lanUrl && originOf(lan.normalizeLan(item.lanUrl)) === origin);
+  if (!hit || !lan.isFnServer(hit)) return false;
+  log.warn(`内网直连加载失败，已解绑并回退 FN 通道：${hit.lanUrl}`);
+  store.updateServer(hit.id, { lanUrl: '' });
+  broadcast('server:list-changed', store.listServers());
+  broadcast('lan:fallback', {
+    serverId: hit.id,
+    serverName: hit.name || hit.url,
+    failedUrl: hit.lanUrl,
+    reason: 'load-failed'
+  });
+  if (contents && !contents.isDestroyed()) {
+    contents.loadURL(hit.url).catch(() => {});
+  }
+  return true;
+}
+
 function register() {
+  /* 内网直连用的是 NAS 自签证书，Chromium 默认会拦下。
+     这里只放行「用户确认绑定、且证书指纹与记录一致」的内网地址；指纹对不上一律不信任，
+     所以同一个 IP 后面换了另一台设备时，连接会直接失败并回退 FN 通道，不会静默连到别人的 NAS。 */
+  app.on('web-contents-created', (event, contents) => {
+    contents.on('certificate-error', (evt, url, error, certificate, callback) => {
+      try {
+        const parsed = new URL(url);
+        const expected = lanTrustedFingerprint(parsed.hostname, parsed.port || 443);
+        if (expected) {
+          const actual = fingerprintFromPem(certificate && certificate.data);
+          if (actual && actual === expected) {
+            log.info(`内网直连证书身份校验通过：${parsed.host}`);
+            evt.preventDefault();
+            callback(true);
+            return;
+          }
+          log.warn(`内网直连证书身份不符，已拒绝：${parsed.host}（${error}）`);
+        }
+      } catch (err) {
+        log.error('证书身份校验异常', err && err.message);
+      }
+      callback(false);
+    });
+
+    /* 内网直连最终没加载成功（证书被拒、端口关闭、设备已换成别人）：
+       解绑并回退 FN 通道，避免停在一个来路不明的页面上。 */
+    contents.on('did-fail-load', (evt, errorCode, errorDescription, validatedURL, isMainFrame) => {
+      if (!isMainFrame) return;
+      if (errorCode === -3) return; /* 用户主动中断，不算失败 */
+      try {
+        fallbackFromLan(contents, validatedURL);
+      } catch (err) {
+        log.error('内网直连回退失败', err && err.message);
+      }
+    });
+  });
+
   /* ---------------- 启动与全局 ---------------- */
   ipcMain.handle('app:boot', async () => {
     const stored = store.activeServer();
-    /* FN ID 设备第一次启动且还没记录内网地址时，先花最多 4 秒探测一次局域网：
-       有结果就直接用内网 IP 打开，避免先按 FN ID 加载、随后热切换导致重新登录。 */
-    if (stored && lan.isFnServer(stored) && !stored.lanUrl) {
-      await Promise.race([
-        autoBindLan(stored, { silent: true }).catch(() => null),
-        new Promise((resolve) => { setTimeout(resolve, 4000); })
-      ]);
-    }
     const current = stored ? (store.findServer(stored.id) || stored) : stored;
-    /* 启动时判定线路：本机在内网就用内网 IP 打开，不在内网继续用 FN ID */
+    /* 启动时判定线路：只有身份校验通过的内网绑定才直连，其余继续用 FN ID。
+       3.3.x 会在启动时先阻塞 4 秒等自动扫描绑定，现有绑定都是用户确认过的，无需再等。 */
     const server = current ? await runtimeServer(current) : current;
     const partition = server ? store.partitionOf(server.id) : 'persist:fnos';
     ensureSession(partition);
-    if (current) autoBindLan(current).catch(() => {});
+    /* 未绑定的 FN ID 设备：后台探测，仅提示候选，不自动绑定 */
+    if (current) probeLan(current).catch(() => {});
     return {
       platform: process.platform,
       appName: app.getName(),
@@ -539,29 +662,46 @@ function register() {
       lanUrl: server.lanUrl || '',
       runtimeUrl: runtime.url || server.url,
       lanVia: !!runtime.lanVia,
+      lanVerified: !!runtime.lanVerified,
+      lanEncrypted: !!runtime.lanEncrypted,
+      lanFingerprint: server.lanFingerprint || '',
+      lanProblem: runtime.lanProblem || '',
       routeReason: runtime.routeReason || ''
     };
   });
 
-  /* 扫描本机所在网段，供设置页手动选择内网地址 */
+  /* 扫描本机所在网段，供设置页手动选择内网地址。扫描结果只是候选，绑定必须由用户确认。 */
   ipcMain.handle('net:lan-scan', async () => {
     try {
       const list = await lan.discover({ force: true });
-      return { ok: true, list };
+      return {
+        ok: true,
+        list: list.map((item) => ({
+          url: item.url,
+          label: item.label,
+          protocol: item.protocol,
+          encrypted: item.protocol === 'https',
+          fingerprint: item.fingerprint || '',
+          verified: !!item.verified
+        }))
+      };
     } catch (err) {
       return { ok: false, error: err.message, list: [] };
     }
   });
 
-  /* 绑定/解绑设备的内网地址；保存的地址（FN ID）保持不变 */
+  /* 绑定/解绑设备的内网地址；保存的地址（FN ID）保持不变。
+     绑定时现取该地址的设备身份（TLS 证书指纹）并写入记录；运行时按指纹复核，指纹不符就不直连。 */
   ipcMain.handle('net:lan-bind', async (event, payload) => {
     try {
       const input = payload || {};
       const server = store.findServer(input.serverId);
       if (!server) return { ok: false, error: '设备不存在' };
-      const result = store.updateServer(server.id, { lanUrl: input.lanUrl || '' });
-      if (!result || result.ok === false) return result || { ok: false, error: '设置内网地址失败' };
-      const updated = unpackServer(result);
+      const bound = input.lanUrl
+        ? await bindLan(server, input.lanUrl)
+        : store.updateServer(server.id, { lanUrl: '' });
+      if (!bound || bound.ok === false) return bound || { ok: false, error: '设置内网地址失败' };
+      const updated = unpackServer(bound);
       broadcast('server:list-changed', store.listServers());
       let runtime = null;
       const active = store.activeServer();
@@ -572,8 +712,35 @@ function register() {
       return {
         ok: true,
         server: updated,
+        lanUrl: (updated && updated.lanUrl) || '',
+        lanFingerprint: (updated && updated.lanFingerprint) || '',
+        encrypted: !!bound.encrypted,
         lanVia: !!(runtime && runtime.lanVia),
-        runtimeUrl: (runtime && runtime.url) || updated.url
+        runtimeUrl: (runtime && runtime.url) || (updated && updated.url) || ''
+      };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  });
+
+  /* 重新校验已绑定的内网地址：指纹是否仍与绑定时一致，不一致要立刻解绑并回退 FN 通道 */
+  ipcMain.handle('net:lan-verify', async (event, payload) => {
+    try {
+      const input = payload || {};
+      const server = store.findServer(input.serverId);
+      if (!server) return { ok: false, error: '设备不存在' };
+      if (!server.lanUrl) return { ok: true, bound: false, match: false };
+      lan.clearCache(server.id);
+      const identity = await lan.identify(server.lanUrl);
+      const expected = String(server.lanFingerprint || '').toLowerCase();
+      const match = !!(identity && identity.ok && identity.fingerprint && identity.fingerprint === expected);
+      return {
+        ok: true,
+        bound: true,
+        match,
+        lanUrl: server.lanUrl,
+        protocol: (identity && identity.protocol) || '',
+        fingerprint: (identity && identity.fingerprint) || ''
       };
     } catch (err) {
       return { ok: false, error: err.message };
@@ -825,16 +992,9 @@ function register() {
       if (!resolved.ok) return { ok: false, error: resolved.error };
       const server = store.addServer({ ...(input || {}), url: resolved.url });
       if (!server || !server.ok) return { ok: false, error: (server && server.error) || '连接失败' };
-      let record = store.findServer(server.server.id) || server.server;
-      /* FN ID 登录：先判断本机是否与该 NAS 同网段。有内网地址且可达就用内网 IP 登录，
-         否则保持 FN ID；首次使用没记录内网地址时，最多等 4 秒做一次局域网探测。 */
-      if (lan.isFnServer(record) && !record.lanUrl) {
-        await Promise.race([
-          autoBindLan(record, { silent: true }).catch(() => null),
-          new Promise((resolve) => { setTimeout(resolve, 4000); })
-        ]);
-        record = store.findServer(record.id) || record;
-      }
+      const record = store.findServer(server.server.id) || server.server;
+      /* FN ID 登录：只有「用户确认过 + 身份校验通过」的绑定才走内网 IP，其余一律保持 FN ID。
+         3.3.x 会在这里阻塞最多 4 秒并顺手自动绑定扫到的设备，这正是误连的来源，现已移除。 */
       const runtime = await runtimeServer(record);
       const partition = store.partitionOf(record.id);
       ensureSession(partition);

@@ -1,39 +1,55 @@
 'use strict';
 
 /**
- * 内网直连（FN ID 登录时自动判断本机是否与该 NAS 处于同一局域网）。
+ * 内网直连（FN ID 登录时判断本机是否与该 NAS 处于同一局域网）。
  *
- * 规则：
- * - 设备保存的地址永远是用户填写的地址（FN ID 设备保存 FN ID），本模块只在「运行时」决定真正加载的地址；
- * - FN ID 设备若绑定了内网地址，且该地址 TCP 可达（说明本机就在内网），则本次加载走内网 IP；
- * - 探测不通（不在内网 / NAS 关机 / 换到外网）时立即回退到 FN ID，不做任何地址改写；
- * - 未绑定内网地址时，可扫描本机所在网段自动发现飞牛设备，只发现唯一一台时自动绑定，多台则交给用户选择。
+ * 3.4.0 起改为「身份锚定」模型，修复 3.3.x「扫到局域网里唯一一台飞牛就自动绑定」的误连问题：
+ * 发现某台设备是飞牛，并不等于它就是用户填的那个 FN ID，两者必须分开。
+ *
+ * 1. 绑定只能由用户确认：扫描只产出候选，绝不自动写进设备记录；
+ * 2. 绑定必须带设备身份：记录该地址的 TLS 证书指纹（SHA-256），运行时先校验指纹再走内网；
+ * 3. 身份不符立即放弃：指纹不一致 / 无指纹却声称加密 / 绑定未确认，一律回退 FN Connect，绝不静默走错；
+ * 4. 网络代际：本机网段变化（换 WiFi、换网络）时作废全部缓存，重新校验而不是盲信旧地址；
+ * 5. 优先加密直连：扫描与绑定优先 https 端口，避免内网直连退化成明文。
+ *
+ * 设备记录里保存的地址永远是用户填写的地址（FN ID 设备保存 FN ID），本模块只决定本次运行时真正加载哪个地址。
  */
 
 const net = require('node:net');
 const os = require('node:os');
+const tls = require('node:tls');
 const http = require('node:http');
 const https = require('node:https');
 
 const addr = require('./addr');
 
 const PROBE_TIMEOUT = 1200;
+const IDENTITY_TIMEOUT = 1500;
 const CACHE_TTL = 30 * 1000;
 const SCAN_TIMEOUT = 400;
 const SCAN_CONCURRENCY = 210;
 const DISCOVER_COOLDOWN = 10 * 60 * 1000;
-const FINGERPRINT_TTL = 30 * 60 * 1000;
+const PAGE_SNIFF_TTL = 30 * 60 * 1000;
 
 /* 虚拟网卡前缀/关键字：这些网段扫了也连不到 NAS，白费时间 */
 const VIRTUAL_IFACE = /(virtual|vmware|virtualbox|vethernet|hyper-v|docker|br-|veth|utun|tap|tun|tailscale|zerotier|loopback|wsl)/i;
 
 const probeCache = new Map();
-const fingerprintCache = new Map();
+const pageCache = new Map();
 let lastDiscover = { at: 0, list: [] };
+let lastNetGen = '';
 
 function hostOf(url) {
   try {
     return String(new URL(String(url || '')).hostname || '').toLowerCase();
+  } catch (err) {
+    return '';
+  }
+}
+
+function protocolOf(url) {
+  try {
+    return new URL(String(url || '')).protocol === 'https:' ? 'https' : 'http';
   } catch (err) {
     return '';
   }
@@ -65,11 +81,46 @@ function normalizeLan(input) {
   if (target.fnConnect || isFnHost(target.hostname)) return '';
   const host = String(target.hostname || '').toLowerCase();
   const domainLike = /\.(local|lan|home\.arpa|home)$/i.test(host);
-  if (!addr.isPrivateHost(host) && !domainLike) {
-    /* 明确是公网 IP 时也拒绝；域名形式（非 .local 类）无法可靠判定，同样拒绝 */
-    return '';
-  }
+  if (!addr.isPrivateHost(host) && !domainLike) return '';
   return target.url;
+}
+
+/** 本机物理网卡所在网段（不含虚拟网卡） */
+function subnets() {
+  const out = new Set();
+  let ifaces = {};
+  try {
+    ifaces = os.networkInterfaces() || {};
+  } catch (err) {
+    return [];
+  }
+  Object.keys(ifaces).forEach((name) => {
+    if (VIRTUAL_IFACE.test(String(name || ''))) return;
+    (ifaces[name] || []).forEach((item) => {
+      if (!item) return;
+      if (item.family !== 'IPv4' && item.family !== 4) return;
+      if (item.internal) return;
+      if (!addr.isPrivateHost(item.address)) return;
+      const parts = String(item.address || '').split('.');
+      if (parts.length !== 4) return;
+      out.add(parts.slice(0, 3).join('.'));
+    });
+  });
+  return Array.from(out).sort();
+}
+
+/**
+ * 网络代际：本机网段集合一旦变化（换 WiFi、切热点、插网线），
+ * 之前记下的可达性与指纹结论全部作废，必须重新校验。
+ * @returns {string}
+ */
+function netGeneration() {
+  const current = subnets().join(',');
+  if (lastNetGen && current !== lastNetGen) {
+    probeCache.clear();
+  }
+  lastNetGen = current;
+  return current;
 }
 
 /** 端口是否可达（TCP 握手成功即视为可达，不依赖证书/HTTP 状态码） */
@@ -86,33 +137,66 @@ function reachable(url, timeout) {
   return addr.probePort(parsed.hostname, port, timeout || PROBE_TIMEOUT);
 }
 
-function localPrefixes() {
-  const out = new Set();
-  let ifaces = {};
+/**
+ * 取对端 TLS 证书指纹（SHA-256，去掉分隔符的小写十六进制）。
+ * 这是内网直连的设备身份：每台飞牛自签证书独立，指纹即设备指纹；IP 被别的设备复用时指纹必然变化。
+ * @param {string} url
+ * @param {number} [timeout]
+ * @returns {Promise<string>} 取不到返回空串
+ */
+function tlsFingerprint(url, timeout) {
+  const value = String(url || '');
+  if (!value) return Promise.resolve('');
+  let parsed;
   try {
-    ifaces = os.networkInterfaces() || {};
+    parsed = new URL(value);
   } catch (err) {
-    return [];
+    return Promise.resolve('');
   }
-  Object.keys(ifaces).forEach((name) => {
-    if (VIRTUAL_IFACE.test(String(name || ''))) return;
-    (ifaces[name] || []).forEach((item) => {
-      if (!item) return;
-      if (item.family !== 'IPv4' && item.family !== 4) return;
-      if (item.internal) return;
-      const parts = String(item.address || '').split('.');
-      if (parts.length !== 4) return;
-      if (!addr.isPrivateHost(item.address)) return;
-      out.add(parts.slice(0, 3).join('.'));
+  if (parsed.protocol !== 'https:') return Promise.resolve('');
+  const host = parsed.hostname;
+  const port = Number(parsed.port) || 443;
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+    let socket;
+    try {
+      socket = tls.connect({
+        host,
+        port,
+        servername: addr.isIpHost(host) ? undefined : host,
+        rejectUnauthorized: false,   /* 只取指纹，不做信任判断；信任判断在 verifyIdentity 里按已记录指纹比对 */
+        timeout: timeout || IDENTITY_TIMEOUT
+      }, () => {
+        try {
+          const cert = socket.getPeerCertificate() || {};
+          const raw = String(cert.fingerprint256 || cert.fingerprint || '');
+          finish(raw.replace(/:/g, '').toLowerCase());
+        } catch (err) {
+          finish('');
+        }
+        try { socket.end(); } catch (err) { /* 忽略 */ }
+      });
+    } catch (err) {
+      finish('');
+      return;
+    }
+    socket.on('timeout', () => {
+      try { socket.destroy(); } catch (err) { /* 忽略 */ }
+      finish('');
     });
+    socket.on('error', () => finish(''));
   });
-  return Array.from(out);
 }
 
-/** 抓一次登录页特征，确认对端确实是飞牛 NAS（用于自动绑定时避免连错设备） */
-function fingerprint(url) {
-  const hit = fingerprintCache.get(url);
-  if (hit && Date.now() - hit.at < FINGERPRINT_TTL) return Promise.resolve(hit.verified);
+/** 抓一次登录页特征，确认对端确实是飞牛 NAS。仅用于界面展示候选，不作为绑定依据。 */
+function looksLikeFnas(url) {
+  const hit = pageCache.get(url);
+  if (hit && Date.now() - hit.at < PAGE_SNIFF_TTL) return Promise.resolve(hit.verified);
   const value = String(url || '');
   let parsed;
   try {
@@ -122,7 +206,7 @@ function fingerprint(url) {
   }
   const client = parsed.protocol === 'https:' ? https : http;
   const done = (verified) => {
-    fingerprintCache.set(url, { verified, at: Date.now() });
+    pageCache.set(url, { verified, at: Date.now() });
     return verified;
   };
   return new Promise((resolve) => {
@@ -150,7 +234,7 @@ function fingerprint(url) {
           if (body.length > 8192) return;
           body += chunk;
         });
-        res.on('end', () => finish(/飞牛|fnos/i.test(body) || /飞牛|fnos/i.test(String(res.headers.server || ''))));
+        res.on('end', () => finish(/飞牛|fnos|fnOS/i.test(body) || /飞牛|fnos/i.test(String(res.headers.server || ''))));
         res.on('error', () => finish(false));
       });
     } catch (err) {
@@ -167,16 +251,62 @@ function fingerprint(url) {
 }
 
 /**
- * 扫描本机所在网段，发现可能的内网 NAS。
+ * 识别一个内网地址到底连着什么设备。
+ * @param {string} input
+ * @returns {Promise<{ok:boolean,url:string,protocol:string,fingerprint:string,encrypted:boolean,error?:string,reason?:string}>}
+ */
+async function identify(input) {
+  const url = normalizeLan(input);
+  if (!url) return { ok: false, url: '', protocol: '', fingerprint: '', encrypted: false, error: '不是有效的局域网地址' };
+  const protocol = protocolOf(url);
+  const alive = await reachable(url, PROBE_TIMEOUT);
+  if (!alive) return { ok: false, url, protocol, fingerprint: '', encrypted: protocol === 'https', reason: 'unreachable' };
+  const fingerprint = protocol === 'https' ? await tlsFingerprint(url) : '';
+  return { ok: true, url, protocol, fingerprint, encrypted: protocol === 'https' };
+}
+
+/**
+ * 校验某个内网地址是否仍是当初绑定的那台设备。
+ * @param {object} server 设备记录
+ * @param {string} lanUrl 规范化后的内网地址
+ * @param {string} expected 绑定时记录下来的指纹
+ */
+async function verifyIdentity(server, lanUrl, expected) {
+  const gen = netGeneration();
+  const key = `${(server && server.id) || ''}|${lanUrl}`;
+  const cached = probeCache.get(key);
+  if (cached && cached.gen === gen && Date.now() - cached.at < CACHE_TTL) return cached;
+
+  const protocol = protocolOf(lanUrl);
+  const alive = await reachable(lanUrl, PROBE_TIMEOUT);
+  let fingerprint = '';
+  let identityOk = false;
+  if (alive) {
+    if (protocol === 'https') {
+      fingerprint = await tlsFingerprint(lanUrl);
+      identityOk = !!expected && fingerprint === expected;
+    } else {
+      /* 明文直连没有证书可校验：只有用户确认过的绑定才允许，且不视为「已验证身份」 */
+      identityOk = !expected;
+    }
+  }
+  const result = { alive, identityOk, fingerprint, protocol, gen, at: Date.now() };
+  probeCache.set(key, result);
+  return result;
+}
+
+/**
+ * 扫描本机所在网段，发现可能的内网 NAS。结果只作候选，绝不自动绑定。
+ * 端口优先 https，同一台设备两个端口都开时取加密的那个。
  * @param {{force?:boolean}} [options]
- * @returns {Promise<Array<{url:string,host:string,port:number,label:string,verified:boolean}>>}
+ * @returns {Promise<Array<{url:string,host:string,port:number,label:string,verified:boolean,protocol:string,fingerprint:string}>>}
  */
 async function discover(options) {
   const opts = options || {};
   const now = Date.now();
   if (!opts.force && now - lastDiscover.at < DISCOVER_COOLDOWN) return lastDiscover.list.slice();
 
-  const prefixes = localPrefixes();
+  const prefixes = subnets();
   if (!prefixes.length) {
     lastDiscover = { at: now, list: [] };
     return [];
@@ -187,21 +317,22 @@ async function discover(options) {
     for (let index = 1; index <= 254; index += 1) hosts.push(`${prefix}.${index}`);
   });
 
+  const ports = [
+    { port: Number(addr.HTTPS_DEFAULT_PORT), scheme: 'https' },
+    { port: Number(addr.HTTP_DEFAULT_PORT), scheme: 'http' }
+  ].filter((item) => Number.isFinite(item.port) && item.port > 0);
+
   const found = [];
   let cursor = 0;
-  const ports = [Number(addr.HTTP_DEFAULT_PORT), Number(addr.HTTPS_DEFAULT_PORT)]
-    .filter((port) => Number.isFinite(port) && port > 0);
-
   const worker = async () => {
     while (cursor < hosts.length) {
       const host = hosts[cursor];
       cursor += 1;
       for (let index = 0; index < ports.length; index += 1) {
-        const port = ports[index];
-        const ok = await addr.probePort(host, port, SCAN_TIMEOUT);
+        const item = ports[index];
+        const ok = await addr.probePort(host, item.port, SCAN_TIMEOUT);
         if (!ok) continue;
-        const scheme = port === Number(addr.HTTPS_DEFAULT_PORT) ? 'https' : 'http';
-        found.push({ host, port, url: `${scheme}://${host}:${port}` });
+        found.push({ host, port: item.port, scheme: item.scheme, url: `${item.scheme}://${host}:${item.port}` });
         break;
       }
     }
@@ -214,18 +345,22 @@ async function discover(options) {
   const list = [];
   for (let index = 0; index < found.length; index += 1) {
     const item = found[index];
-    const verified = await fingerprint(item.url);
+    const verified = await looksLikeFnas(item.url);
+    const fingerprint = item.scheme === 'https' ? await tlsFingerprint(item.url) : '';
     list.push({
       url: item.url,
       host: item.host,
       port: item.port,
+      protocol: item.scheme,
       label: `${item.host}:${item.port}`,
-      verified
+      verified,
+      fingerprint
     });
   }
 
   list.sort((left, right) => {
     if (left.verified !== right.verified) return left.verified ? -1 : 1;
+    if (left.protocol !== right.protocol) return left.protocol === 'https' ? -1 : 1;
     return left.host.localeCompare(right.host, undefined, { numeric: true });
   });
 
@@ -238,22 +373,26 @@ function lastDiscoverResult() {
 }
 
 function clearCache(serverId) {
-  if (serverId) {
-    probeCache.delete(String(serverId));
+  if (!serverId) {
+    probeCache.clear();
     return;
   }
-  probeCache.clear();
+  const prefix = `${String(serverId)}|`;
+  Array.from(probeCache.keys()).forEach((key) => {
+    if (key.indexOf(prefix) === 0) probeCache.delete(key);
+  });
 }
 
 /** 记一次「这台设备在内网可达/不可达」，供界面展示线路状态 */
 function markProbe(serverId, alive) {
   if (!serverId) return;
-  probeCache.set(String(serverId), { alive: !!alive, at: Date.now() });
+  probeCache.set(`${String(serverId)}|`, { alive: !!alive, at: Date.now(), gen: lastNetGen, identityOk: false, protocol: '' });
 }
 
 /**
  * 决定本次真正加载的地址。
  * 返回值始终包含保存的地址 `sourceUrl` / FN 地址 `fnUrl`，渲染层看到的 `url` 才是运行时目标。
+ * 只有身份校验通过才返回内网地址，否则回退 FN 通道并给出 routeReason。
  * @param {object} server store 中的设备记录
  * @param {{lanPrefer?:boolean, timeout?:number}} [options]
  */
@@ -267,25 +406,38 @@ async function resolve(server, options) {
   base.fnUrl = fnMode ? String(server.url) : '';
   base.lanUrl = normalizeLan(server.lanUrl);
   base.lanVia = false;
+  base.lanVerified = false;
+  base.lanEncrypted = false;
   base.routeReason = fnMode ? 'fnid' : 'direct';
 
-  if (!fnMode) return base;               /* 本来就是 IP / 局域网域名，直接用 */
-  if (opts.lanPrefer === false) return base;
-  if (!base.lanUrl) return base;
-
-  const key = String(server.id || base.lanUrl);
-  const cached = probeCache.get(key);
-  let alive;
-  if (cached && Date.now() - cached.at < CACHE_TTL) {
-    alive = cached.alive;
-  } else {
-    alive = await reachable(base.lanUrl, opts.timeout || PROBE_TIMEOUT);
-    probeCache.set(key, { alive, at: Date.now() });
+  if (!fnMode) return base;
+  if (opts.lanPrefer === false) {
+    base.routeReason = 'lan-disabled';
+    return base;
   }
-  if (!alive) return base;
+  if (!base.lanUrl) {
+    base.routeReason = 'lan-unbound';
+    return base;
+  }
+
+  const expected = String(server.lanFingerprint || '').toLowerCase();
+  const result = await verifyIdentity(server, base.lanUrl, expected);
+  base.lanFingerprint = expected;
+  if (!result.alive) {
+    base.routeReason = 'lan-offline';
+    return base;
+  }
+  if (!result.identityOk) {
+    /* 身份不符 / 绑定未经确认：宁可走 FN 通道，也不静默连到别人的 NAS */
+    base.routeReason = expected ? 'lan-identity-mismatch' : 'lan-unconfirmed';
+    base.lanProblem = expected ? 'identity' : 'unconfirmed';
+    return base;
+  }
 
   base.url = base.lanUrl;
   base.lanVia = true;
+  base.lanVerified = result.protocol === 'https';
+  base.lanEncrypted = result.protocol === 'https';
   base.routeReason = 'lan';
   return base;
 }
@@ -295,6 +447,10 @@ module.exports = {
   isFnServer,
   normalizeLan,
   reachable,
+  subnets,
+  netGeneration,
+  tlsFingerprint,
+  identify,
   discover,
   lastDiscoverResult,
   clearCache,

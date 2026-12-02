@@ -215,14 +215,38 @@ function updateServer(id, patch) {
   if (patch && patch.url) {
     const url = normalizeUrl(patch.url);
     if (!url) return { ok: false, error: '地址无效' };
+    if (url !== server.url) {
+      /* 设备地址被改写说明对象变了：旧的设备身份不再可信，解绑内网地址，等用户重新确认 */
+      delete server.lanUrl;
+      delete server.lanFingerprint;
+      delete server.lanBoundAt;
+      delete server.lanBoundNet;
+      lan.clearCache(server.id);
+    }
     server.url = url;
   }
-  /* 内网直连地址：只允许私网地址，空串表示解除绑定；保存的 url（FN ID）不受影响 */
+  /* 内网直连地址：只允许私网地址，空串表示解除绑定；保存的 url（FN ID）不受影响。
+     3.4.0 起绑定必须带身份：lanFingerprint 是绑定时采集的 TLS 证书指纹，
+     没有指纹的绑定视为「未验证」，运行时不会拿去直连，因此不会误连局域网里别的飞牛。 */
   if (patch && patch.lanUrl !== undefined) {
     const lanUrl = patch.lanUrl ? lan.normalizeLan(patch.lanUrl) : '';
     if (patch.lanUrl && !lanUrl) return { ok: false, error: '内网地址无效：请填写局域网 IP，例如 192.168.1.20:5666' };
-    if (lanUrl) server.lanUrl = lanUrl;
-    else delete server.lanUrl;
+    if (lanUrl) {
+      /* 同一个内网地址不能同时绑给两个 FN ID 设备，否则必然串台 */
+      const conflict = state.servers.find((item) => item.id !== server.id && lan.normalizeLan(item.lanUrl) === lanUrl);
+      if (conflict) {
+        return { ok: false, error: `该内网地址已绑定到「${conflict.name || conflict.url}」，不能重复绑定` };
+      }
+      server.lanUrl = lanUrl;
+      server.lanFingerprint = String((patch && patch.lanFingerprint) || '').toLowerCase();
+      server.lanBoundAt = Date.now();
+      server.lanBoundNet = lan.netGeneration();
+    } else {
+      delete server.lanUrl;
+      delete server.lanFingerprint;
+      delete server.lanBoundAt;
+      delete server.lanBoundNet;
+    }
     lan.clearCache(server.id);
   }
   persist();

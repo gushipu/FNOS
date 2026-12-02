@@ -152,6 +152,7 @@ select {
 .server-lan {
   flex: 1 1 100%;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   padding-top: 8px;
@@ -163,6 +164,47 @@ select {
   font-size: 11.5px;
   color: var(--text-dim);
   word-break: break-all;
+}
+
+/* 当前线路判定结果，独占一行 */
+.server-lan-status {
+  flex: 1 1 100%;
+  font-size: 11.5px;
+  color: var(--text-dim);
+  opacity: 0.9;
+}
+
+.server-lan-status:empty { display: none; }
+
+/* 扫描到的候选设备列表，必须由用户确认后才会绑定 */
+.server-lan-candidates {
+  flex: 1 1 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-dim);
+}
+
+.server-lan-candidates:empty { display: none; }
+
+.server-lan-candidate {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  word-break: break-all;
+}
+
+.server-lan-candidate > span { flex: 1 1 0; min-width: 0; }
+
+.server-lan-tip {
+  padding: 4px 2px;
+  color: var(--accent-dim);
 }
 
 .server-cred-input {

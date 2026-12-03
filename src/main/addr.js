@@ -9,6 +9,7 @@
  *  - 局域网主机名（.local / .lan / .home.arpa）未写端口：与 IP 同样补默认端口
  *  - 公网域名未写端口：不补端口，保持 http://域名 / https://域名
  *  - 写显式端口：一律按输入端口，不做覆盖
+ *  - 未写协议：端口为 5667（飞牛默认 HTTPS 端口）按 https 推断，其余按 http 推断
  *  - FN ID：走 FN Connect 通道，固定 https://<id>.fnos.net
  *  - FN Connect 主机名（含容器应用子域名 app.<id>.fnos.net）：一律 https，端口原样保留；
  *    但中继只转发 443，非 443 端口会被标记 fnPortBlocked 供上层提示
@@ -161,11 +162,12 @@ function parseTarget(input) {
     if (target) return target;
   }
 
-  /* 其余按 URL 处理，缺协议时补 http:// */
+  /* 其余按 URL 处理；缺协议时按端口推断，避免把 HTTPS 端口当成明文端口 */
   const hasScheme = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(value);
+  const guessedProtocol = !hasScheme && readExplicitPort(value) === HTTPS_DEFAULT_PORT ? 'https://' : 'http://';
   let parsed;
   try {
-    parsed = new URL(hasScheme ? value : 'http://' + value);
+    parsed = new URL(hasScheme ? value : guessedProtocol + value);
   } catch (err) {
     return null;
   }

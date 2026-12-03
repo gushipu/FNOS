@@ -131,7 +131,16 @@ async function bindLan(server, lanUrl) {
   const normalized = lan.normalizeLan(lanUrl);
   if (!normalized) return { ok: false, error: '内网地址无效：请填写局域网 IP，例如 192.168.1.20:5667' };
   const identity = await lan.identify(normalized);
-  if (!identity || !identity.ok) return { ok: false, error: '该地址当前不可达，请确认设备在线并处于同一局域网' };
+  if (!identity || !identity.ok) {
+    if (identity && identity.reason === 'protocol-mismatch') {
+      return { ok: false, error: '该端口没有 HTTP 明文服务：请填写 https:// 地址或正确端口' };
+    }
+    return { ok: false, error: '该地址当前不可达，请确认设备在线并处于同一局域网' };
+  }
+  if (identity.encrypted && !identity.fingerprint) {
+    /* 加密绑定必须带指纹，否则运行时永远判定「绑定未确认」，绑了也用不上 */
+    return { ok: false, error: '无法读取该地址的 TLS 证书，不能完成身份绑定：请确认端口是 NAS 的 HTTPS 入口，或改用 FN ID' };
+  }
   const updated = store.updateServer(server.id, {
     lanUrl: normalized,
     lanFingerprint: identity.fingerprint || ''
@@ -731,13 +740,27 @@ function register() {
       if (!server) return { ok: false, error: '设备不存在' };
       if (!server.lanUrl) return { ok: true, bound: false, match: false };
       lan.clearCache(server.id);
-      const identity = await lan.identify(server.lanUrl);
       const expected = String(server.lanFingerprint || '').toLowerCase();
+      if (!expected) {
+        /* 明文绑定没有证书可校验：这不等于身份不符，绝不能因为「没法复核」就把用户的绑定清掉 */
+        return {
+          ok: true,
+          bound: true,
+          match: false,
+          plaintext: true,
+          lanUrl: server.lanUrl,
+          protocol: 'http',
+          fingerprint: '',
+          message: '明文内网地址没有证书可用于身份复核'
+        };
+      }
+      const identity = await lan.identify(server.lanUrl);
       const match = !!(identity && identity.ok && identity.fingerprint && identity.fingerprint === expected);
       return {
         ok: true,
         bound: true,
         match,
+        plaintext: false,
         lanUrl: server.lanUrl,
         protocol: (identity && identity.protocol) || '',
         fingerprint: (identity && identity.fingerprint) || ''

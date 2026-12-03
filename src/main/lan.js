@@ -251,6 +251,58 @@ function looksLikeFnas(url) {
 }
 
 /**
+ * 明文 HTTP 通道探测：只有真正收到 HTTP 响应才算「这个端口说 http」。
+ * TCP 能连上不等于协议对得上——把 https 端口当明文用，运行时握手会失败并反复回退。
+ * @param {string} input
+ * @returns {Promise<boolean>}
+ */
+function httpReachable(input) {
+  const url = normalizeLan(input) || String(input || '');
+  if (protocolOf(url) !== 'http') return Promise.resolve(false);
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch (err) {
+    return Promise.resolve(false);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
+    let request;
+    try {
+      request = http.request({
+        protocol: 'http:',
+        hostname: parsed.hostname,
+        port: Number(parsed.port) || 80,
+        path: '/',
+        method: 'GET',
+        timeout: PROBE_TIMEOUT,
+        headers: { 'User-Agent': 'fnos-desktop/lan-probe' }
+      }, (res) => {
+        /* nginx 对「明文请求打到 ssl 端口」会回 400：这不是可用的明文入口 */
+        const status = Number(res.statusCode) || 0;
+        const usable = (status >= 200 && status < 400) || status === 401 || status === 403;
+        res.resume();
+        finish(usable);
+      });
+    } catch (err) {
+      finish(false);
+      return;
+    }
+    request.on('timeout', () => {
+      try { request.destroy(); } catch (err) { /* 忽略 */ }
+      finish(false);
+    });
+    request.on('error', () => finish(false));
+    request.end();
+  });
+}
+
+/**
  * 识别一个内网地址到底连着什么设备。
  * @param {string} input
  * @returns {Promise<{ok:boolean,url:string,protocol:string,fingerprint:string,encrypted:boolean,error?:string,reason?:string}>}
@@ -261,6 +313,10 @@ async function identify(input) {
   const protocol = protocolOf(url);
   const alive = await reachable(url, PROBE_TIMEOUT);
   if (!alive) return { ok: false, url, protocol, fingerprint: '', encrypted: protocol === 'https', reason: 'unreachable' };
+  if (protocol === 'http' && !(await httpReachable(url))) {
+    /* TCP 通但不说 HTTP：多半是 https 端口被当成明文用，必须拒绝绑定 */
+    return { ok: false, url, protocol, fingerprint: '', encrypted: false, reason: 'protocol-mismatch' };
+  }
   const fingerprint = protocol === 'https' ? await tlsFingerprint(url) : '';
   return { ok: true, url, protocol, fingerprint, encrypted: protocol === 'https' };
 }
@@ -447,6 +503,7 @@ module.exports = {
   isFnServer,
   normalizeLan,
   reachable,
+  httpReachable,
   subnets,
   netGeneration,
   tlsFingerprint,

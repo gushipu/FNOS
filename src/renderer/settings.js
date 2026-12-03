@@ -225,7 +225,11 @@ async function loadServers() {
       candidates.className = 'server-lan-candidates';
 
       const routeText = (reason, lanVia) => {
-        if (lanVia) return '当前线路：内网直连（设备身份已校验）';
+        if (lanVia) {
+          return server.lanFingerprint
+            ? '当前线路：内网直连（设备身份已校验）'
+            : '当前线路：内网直连（明文，未校验设备身份）';
+        }
         if (reason === 'lan-disabled') return '当前线路：FN ID（已关闭内网直连）';
         if (reason === 'lan-offline') return '当前线路：FN ID（内网地址当前不可达）';
         if (reason === 'lan-identity-mismatch') return '当前线路：FN ID（该地址的设备身份已变化，直连被阻止）';
@@ -288,15 +292,28 @@ async function loadServers() {
       lanRow.appendChild(statusRow);
       lanRow.appendChild(scanBtn);
       if (server.lanUrl) {
-        lanRow.appendChild(makeButton('复核身份', '', async () => {
-          const res = await api.net.lanVerify({ serverId: server.id });
-          const ok = !!(res && res.ok && res.match);
-          if (typeof toast === 'function') {
-            toast(ok ? '设备身份核验通过' : '设备身份与绑定记录不符，已清除绑定并回退 FN 通道');
-          }
-          if (!ok) await api.net.lanBind({ serverId: server.id, lanUrl: '' });
-          loadServers();
-        }));
+        const plaintext = /^http:\/\//i.test(String(server.lanUrl)) || !server.lanFingerprint;
+        if (plaintext) {
+          /* 明文地址没有证书，复核必然失败；直接说明原因，避免用户点出「绑定被清除」 */
+          const plainTip = document.createElement('div');
+          plainTip.className = 'server-lan-tip';
+          plainTip.textContent = '当前为明文内网地址，没有证书可用于身份复核；需要校验设备身份请绑定 https:// 地址';
+          lanRow.appendChild(plainTip);
+        } else {
+          lanRow.appendChild(makeButton('复核身份', '', async () => {
+            const res = await api.net.lanVerify({ serverId: server.id });
+            if (res && res.ok && res.plaintext) {
+              if (typeof toast === 'function') toast(res.message || '明文内网地址不支持身份复核');
+              return;
+            }
+            const ok = !!(res && res.ok && res.match);
+            if (typeof toast === 'function') {
+              toast(ok ? '设备身份核验通过' : '设备身份与绑定记录不符，已清除绑定并回退 FN 通道');
+            }
+            if (!ok) await api.net.lanBind({ serverId: server.id, lanUrl: '' });
+            loadServers();
+          }));
+        }
         lanRow.appendChild(makeButton('清除', '', async () => {
           await api.net.lanBind({ serverId: server.id, lanUrl: '' });
           loadServers();

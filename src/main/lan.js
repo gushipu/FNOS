@@ -18,6 +18,8 @@
 const net = require('node:net');
 const os = require('node:os');
 const tls = require('node:tls');
+
+const containers = require('./containers');
 const http = require('node:http');
 const https = require('node:https');
 
@@ -498,6 +500,69 @@ async function resolve(server, options) {
   return base;
 }
 
+/* 容器应用（<容器hash>.<FN ID>.fnos.net）在内网是 NAS 上的独立端口，不是主站 vhost。
+   这里只做「地址改写」：设备必须已绑定内网地址且身份校验通过，端口由 containers 发现。
+   任何一步不成立都返回空，调用方继续用 FN Connect，行为与 3.4.1 保持一致。 */
+async function resolveContainer(server, containerUrl, options) {
+  const opts = options || {};
+  const base = { url: '', sourceUrl: String(containerUrl || ''), routeReason: '' };
+  if (!server || !isFnServer(server)) {
+    base.routeReason = 'not-fn';
+    return base;
+  }
+  if (opts.lanPrefer === false) {
+    base.routeReason = 'lan-disabled';
+    return base;
+  }
+  let targetHost = '';
+  try {
+    targetHost = String(new URL(String(containerUrl || '')).hostname || '');
+  } catch (err) {
+    base.routeReason = 'bad-url';
+    return base;
+  }
+  if (!containers.isFnContainerHost(targetHost)) {
+    base.routeReason = 'not-container';
+    return base;
+  }
+  const lanUrl = normalizeLan(server.lanUrl);
+  if (!lanUrl) {
+    base.routeReason = 'lan-unbound';
+    return base;
+  }
+  const expected = String(server.lanFingerprint || '').toLowerCase();
+  const identity = await verifyIdentity(server, lanUrl, expected);
+  if (!identity.alive) {
+    base.routeReason = 'lan-offline';
+    return base;
+  }
+  if (!identity.identityOk) {
+    base.routeReason = expected ? 'lan-identity-mismatch' : 'lan-unconfirmed';
+    return base;
+  }
+  const hit = await containers.resolve({
+    lanUrl,
+    containerUrl,
+    hintTitle: opts.hintTitle,
+    force: opts.force
+  });
+  if (!hit || !hit.ok) {
+    base.routeReason = 'lan-container-miss';
+    return base;
+  }
+  base.url = hit.url;
+  base.origin = hit.origin;
+  base.port = hit.port;
+  base.title = hit.title;
+  base.routeReason = 'lan-container';
+  return base;
+}
+
+/* 容器直连失败时丢弃端口缓存（容器重建后端口会变），下次打开重新发现 */
+function forgetContainer(containerUrl) {
+  return containers.forget(containerUrl);
+}
+
 module.exports = {
   isFnHost,
   isFnServer,
@@ -513,6 +578,8 @@ module.exports = {
   clearCache,
   markProbe,
   resolve,
+  resolveContainer,
+  forgetContainer,
   PROBE_TIMEOUT,
   CACHE_TTL
 };

@@ -62,6 +62,9 @@ contextBridge.exposeInMainWorld('fnos', {
     lanScan: () => invoke('net:lan-scan'),
     lanBind: (payload) => invoke('net:lan-bind', payload),
     lanVerify: (payload) => invoke('net:lan-verify', payload),
+    /* 容器应用（<容器hash>.<FN ID>.fnos.net）在内网是独立端口，加载前先换取内网地址 */
+    resolveContainer: (payload) => invoke('net:container-resolve', payload),
+    forgetContainer: (payload) => invoke('net:container-forget', payload),
     route: (id) => invoke('server:route', id)
   },
 

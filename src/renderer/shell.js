@@ -271,6 +271,27 @@ function isFnPortUrl(value) {
 }
 const tabNodes = new Map();
 
+/* 容器应用地址：<容器hash>.<FN ID>.fnos.net（比设备根地址多一段主机名） */
+function isFnContainerUrl(value) {
+  try {
+    const host = String(new URL(String(value || '')).hostname || '').toLowerCase();
+    if (!/\.(fnos\.net|5ddd\.com)$/.test(host)) return false;
+    return host.split('.').filter(Boolean).length >= 4;
+  } catch (err) {
+    return false;
+  }
+}
+
+/* 向主进程要容器应用的内网地址：主进程会先校验设备身份，任何异常都回退 FN Connect */
+function resolveContainerUrl(url, hint) {
+  const api = window.fnos && window.fnos.net;
+  if (!api || !api.resolveContainer) return Promise.resolve('');
+  const server = state.server || {};
+  return api.resolveContainer({ url, title: String(hint || ''), serverId: server.id || '' })
+    .then((res) => (res && res.ok && res.url ? { url: String(res.url), origin: String(res.origin || '') } : ''))
+    .catch(() => '');
+}
+
 function createTabNode(tab) {
   const node = document.createElement('div');
   node.setAttribute('role', 'tab');
@@ -534,7 +555,8 @@ function createTab(options) {
     try {
       const current = view.getURL();
       if (current && !/error\.html(\?|$)/.test(current)) {
-        tab.url = current;
+        /* 容器应用走内网直连时，标签里仍保留 FN 地址：会话文件存的是外网地址，换网络后还能打开 */
+        if (!tab.lanOrigin || current.indexOf(tab.lanOrigin) !== 0) tab.url = current;
         tab.hasLoaded = true;
         tab.failUrl = '';
       }
@@ -563,6 +585,23 @@ function createTab(options) {
   view.addEventListener('did-fail-load', (event) => {
     if (!event || event.errorCode === -3 || event.errorCode === 0) return;
     if (event.isMainFrame === false) return;
+    /* 容器应用内网直连失败（容器重建导致端口变了、或换了设备）：丢掉这次映射，退回 FN Connect 重试一次，
+       绝不把「内网地址打不开」变成错误页 */
+    if (tab.lanOrigin) {
+      const failedUrl = String((event && event.validatedURL) || '');
+      if (!failedUrl || failedUrl.indexOf(tab.lanOrigin) === 0) {
+        const retryUrl = tab.lanRetryUrl || tab.url;
+        tab.lanOrigin = '';
+        tab.lanRetryUrl = '';
+        try {
+          if (window.fnos.net && window.fnos.net.forgetContainer) window.fnos.net.forgetContainer({ url: retryUrl });
+        } catch (err) { /* 忽略 */ }
+        try {
+          view.setAttribute('src', retryUrl);
+          return;
+        } catch (err) { /* 重试也失败时继续走下面的提示 */ }
+      }
+    }
     const wasLoading = tab.loading;
     clearLoadTimer();
     tab.loading = false;
@@ -632,12 +671,33 @@ function createTab(options) {
 
   // webview 必须先落入 DOM 才能创建 webContents；用 src 属性驱动首次加载，
   // 不依赖 dom-ready（该事件本身要等加载开始后才触发，会形成死锁）。
-  try {
-    view.setAttribute('src', url);
-  } catch (err) {
-    tab.loading = false;
-    renderTabs();
-    toast(`页面加载失败：${(err && err.message) || '未知错误'}`, { type: 'error', duration: 4200 });
+  const startLoad = (target) => {
+    try {
+      view.setAttribute('src', target);
+    } catch (err) {
+      tab.loading = false;
+      renderTabs();
+      toast(`页面加载失败：${(err && err.message) || '未知错误'}`, { type: 'error', duration: 4200 });
+    }
+  };
+
+  // 容器应用（<容器hash>.<FN ID>.fnos.net）在内网是 NAS 上的独立端口，加载前先向主进程换取内网地址；
+  // 换不到（设备没绑内网 / 身份不符 / 端口没找到）就照旧走 FN Connect，行为与之前一致。
+  if (isFnContainerUrl(url) && window.fnos.net && window.fnos.net.resolveContainer) {
+    resolveContainerUrl(url, settings.title || tab.title).then((target) => {
+      if (state.tabs.indexOf(tab) < 0) return;
+      if (target && target.url) {
+        tab.lanOrigin = target.origin || '';
+        tab.lanRetryUrl = url;
+        startLoad(target.url);
+        return;
+      }
+      startLoad(url);
+    }).catch(() => {
+      if (state.tabs.indexOf(tab) >= 0) startLoad(url);
+    });
+  } else {
+    startLoad(url);
   }
 
   if (settings.activate !== false) activateTab(tab.id);

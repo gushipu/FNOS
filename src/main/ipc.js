@@ -10,6 +10,7 @@ const {
 const store = require('./store');
 const addr = require('./addr');
 const lan = require('./lan');
+const containers = require('./containers');
 const windows = require('./windows');
 const tabs = require('./tabs');
 const downloads = require('./downloads');
@@ -768,6 +769,40 @@ function register() {
     } catch (err) {
       return { ok: false, error: err.message };
     }
+  });
+
+  /* 容器应用（<容器hash>.<FN ID>.fnos.net）在内网是独立端口，打开标签前先向主进程换取内网地址。
+     只有设备已绑定内网地址、且身份校验通过才会改写；取不到就返回 ok:false，渲染层继续用 FN Connect。 */
+  ipcMain.handle('net:container-resolve', async (event, payload) => {
+    try {
+      const input = payload || {};
+      const url = String(input.url || '');
+      if (!url) return { ok: false, reason: 'empty' };
+      if (!containers.isFnContainerHost(input.host || url.replace(/^[a-z]+:\/\//i, '').split(/[/:?#]/)[0])) {
+        return { ok: false, reason: 'not-container' };
+      }
+      const settings = store.getSettings();
+      if (settings.lanPrefer === false) return { ok: false, reason: 'lan-disabled' };
+      const server = (input.serverId && store.findServer(input.serverId)) || store.activeServer();
+      if (!server) return { ok: false, reason: 'no-server' };
+      const hit = await lan.resolveContainer(server, url, {
+        hintTitle: input.title,
+        lanPrefer: settings.lanPrefer,
+        force: Boolean(input.force)
+      });
+      if (!hit || !hit.url) return { ok: false, reason: (hit && hit.routeReason) || 'miss' };
+      log.info(`容器应用改走内网直连：${url} -> ${hit.url}`);
+      return { ok: true, url: hit.url, origin: hit.origin, port: hit.port || 0 };
+    } catch (err) {
+      log.error('容器应用内网直连解析失败', err && err.message);
+      return { ok: false, reason: 'error' };
+    }
+  });
+
+  /* 容器直连失败（容器重建导致端口变了、或换了设备）时丢弃缓存，下次重新发现 */
+  ipcMain.handle('net:container-forget', (event, payload) => {
+    const input = payload || {};
+    return { ok: lan.forgetContainer(String(input.url || '')) };
   });
 
   /* ---------------- 凭据保险箱 ---------------- */

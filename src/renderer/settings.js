@@ -215,8 +215,8 @@ async function loadServers() {
       lanText.className = 'server-lan-text';
       const fingerprintShort = (server.lanFingerprint || '').slice(0, 12);
       lanText.textContent = server.lanUrl
-        ? `内网直连：${server.lanUrl}${fingerprintShort ? `（设备身份 ${fingerprintShort}…）` : '（明文，无身份记录）'}｜保存地址仍是 FN ID｜容器应用同样直连内网端口`
-        : '内网直连：未绑定。默认始终走 FN ID（容器应用同样走 FN Connect），不会自动连接局域网里的其他飞牛设备';
+        ? `内网直连：${server.lanUrl}${fingerprintShort ? `（设备身份 ${fingerprintShort}…）` : '（明文，无身份记录）'}｜保存地址仍是 FN ID｜容器应用同样直连内网端口，容器内页面统一走内网地址`
+        : '内网直连：尚未绑定。应用启动时会自动探测本机网段并绑定（本网段内只有一台飞牛时才自动绑定，扫到多台需在此手动选择），绑定后容器内页面统一走内网地址';
 
       const statusRow = document.createElement('div');
       statusRow.className = 'server-lan-status';

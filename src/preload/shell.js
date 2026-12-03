@@ -62,6 +62,10 @@ contextBridge.exposeInMainWorld('fnos', {
     lanScan: () => invoke('net:lan-scan'),
     lanBind: (payload) => invoke('net:lan-bind', payload),
     lanVerify: (payload) => invoke('net:lan-verify', payload),
+    /* 自动探测绑定：登录后不必手动扫描，本网段只有一台飞牛时自动绑定 */
+    lanAuto: (payload) => invoke('net:lan-auto', payload),
+    /* 私网地址协议自适应：容器内页面统一走实测可用的协议（内网多为明文 http） */
+    adaptProtocol: (payload) => invoke('net:local-adapt', payload),
     /* 容器应用（<容器hash>.<FN ID>.fnos.net）在内网是独立端口，加载前先换取内网地址 */
     resolveContainer: (payload) => invoke('net:container-resolve', payload),
     forgetContainer: (payload) => invoke('net:container-forget', payload),

@@ -32,12 +32,16 @@ const SCAN_TIMEOUT = 400;
 const SCAN_CONCURRENCY = 210;
 const DISCOVER_COOLDOWN = 10 * 60 * 1000;
 const PAGE_SNIFF_TTL = 30 * 60 * 1000;
+/* 私网地址协议自适应：局域网里大量容器服务只有明文 http，https 实测不通就按 http 访问 */
+const PROTO_TIMEOUT = 1000;
+const PROTO_TTL = 5 * 60 * 1000;
 
 /* 虚拟网卡前缀/关键字：这些网段扫了也连不到 NAS，白费时间 */
 const VIRTUAL_IFACE = /(virtual|vmware|virtualbox|vethernet|hyper-v|docker|br-|veth|utun|tap|tun|tailscale|zerotier|loopback|wsl)/i;
 
 const probeCache = new Map();
 const pageCache = new Map();
+const protoCache = new Map();
 let lastDiscover = { at: 0, list: [] };
 let lastNetGen = '';
 
@@ -120,6 +124,7 @@ function netGeneration() {
   const current = subnets().join(',');
   if (lastNetGen && current !== lastNetGen) {
     probeCache.clear();
+    protoCache.clear();
   }
   lastNetGen = current;
   return current;
@@ -323,6 +328,71 @@ async function identify(input) {
   return { ok: true, url, protocol, fingerprint, encrypted: protocol === 'https' };
 }
 
+/* ── 私网地址协议自适应 ──────────────────────────────────────────
+   局域网里的容器应用、第三方服务多数只有明文 http；用户手动输入或旧会话里存下的
+   地址常被写成 https://192.168.x.x:58091，加载必然失败。这里对私网地址实测两种协议，
+   用真正能用的那种访问。只对私网主机生效，FN 域名与公网地址原样返回，不做改写。 */
+
+/** 按指定协议重建地址，保留端口 / 路径 / 查询串 */
+function protoUrlOf(parsed, protocol) {
+  const explicit = Number(parsed.port) || (parsed.protocol === 'https:' ? 443 : 80);
+  const defPort = protocol === 'https' ? 443 : 80;
+  const rawHost = String(parsed.hostname || '');
+  const host = rawHost.indexOf(':') >= 0 ? `[${rawHost}]` : rawHost;
+  const auth = parsed.username ? `${parsed.username}${parsed.password ? `:${parsed.password}` : ''}@` : '';
+  const port = explicit === defPort ? '' : `:${explicit}`;
+  return `${protocol}://${auth}${host}${port}${parsed.pathname || '/'}${parsed.search || ''}${parsed.hash || ''}`;
+}
+
+/** 这个 https 端口能不能真的完成 TLS 握手（能拿到证书即算可用） */
+function httpsUsable(host, port, timeout) {
+  return tlsFingerprint(`https://${host}:${port}/`, timeout || PROTO_TIMEOUT).then((fp) => !!fp);
+}
+
+/**
+ * 内网地址统一按「实测可用协议」访问。
+ * @param {string} input
+ * @returns {Promise<{ok:boolean,url:string,switched:boolean,protocol:string,reason:string}>}
+ */
+async function adaptProtocol(input) {
+  const raw = String(input || '');
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch (err) {
+    return { ok: false, url: raw, switched: false, protocol: '', reason: 'bad-url' };
+  }
+  const host = String(parsed.hostname || '');
+  if (!host || !addr.isPrivateHost(host)) {
+    return { ok: true, url: raw, switched: false, protocol: protocolOf(raw), reason: 'not-private' };
+  }
+  const port = Number(parsed.port) || (parsed.protocol === 'https:' ? 443 : 80);
+  const key = `${host}:${port}`;
+  const now = Date.now();
+  const cached = protoCache.get(key);
+  if (cached && now - cached.at < PROTO_TTL) {
+    const url = protoUrlOf(parsed, cached.protocol);
+    return { ok: true, url, switched: url !== raw, protocol: cached.protocol, reason: 'cache' };
+  }
+  if (!(await reachable(`http://${host}:${port}/`, 800))) {
+    return { ok: false, url: raw, switched: false, protocol: protocolOf(raw), reason: 'unreachable' };
+  }
+  const first = protocolOf(raw) === 'https' ? 'https' : 'http';
+  const second = first === 'https' ? 'http' : 'https';
+  const probe = (proto) => (proto === 'https'
+    ? httpsUsable(host, port)
+    : httpReachable(protoUrlOf(parsed, 'http')));
+  let winner = '';
+  if (await probe(first)) winner = first;
+  else if (await probe(second)) winner = second;
+  if (!winner) {
+    return { ok: false, url: raw, switched: false, protocol: first, reason: 'no-protocol' };
+  }
+  protoCache.set(key, { protocol: winner, at: now });
+  const url = protoUrlOf(parsed, winner);
+  return { ok: true, url, switched: url !== raw, protocol: winner, reason: winner === first ? 'same' : 'switched' };
+}
+
 /**
  * 校验某个内网地址是否仍是当初绑定的那台设备。
  * @param {object} server 设备记录
@@ -445,6 +515,36 @@ function clearCache(serverId) {
 function markProbe(serverId, alive) {
   if (!serverId) return;
   probeCache.set(`${String(serverId)}|`, { alive: !!alive, at: Date.now(), gen: lastNetGen, identityOk: false, protocol: '' });
+}
+
+/* ── 自动探测绑定 ───────────────────────────────────────────────
+   FN ID 登录后不必再手动点「扫描并绑定」：本机网段里若只有一台飞牛，直接把它记为
+   内网地址（绑定仍要带 TLS 指纹，运行时按指纹复核）；扫到多台时不自动选，交回设置页
+   由用户确认，避免把局域网里别人的 NAS 绑成自己的。 */
+async function autoBind(server, options) {
+  const opts = options || {};
+  const out = { ok: false, reason: '', candidates: 0, lanUrl: '', fingerprint: '', list: [] };
+  if (!server || !isFnServer(server)) {
+    out.reason = 'not-fn';
+    return out;
+  }
+  const list = await discover({ force: Boolean(opts.force) });
+  const fnas = list.filter((item) => item && item.verified && item.protocol === 'https' && item.fingerprint);
+  out.candidates = fnas.length;
+  out.list = fnas.map((item) => item.url);
+  if (!fnas.length) {
+    out.reason = 'not-found';
+    return out;
+  }
+  if (fnas.length > 1) {
+    out.reason = 'ambiguous';
+    return out;
+  }
+  out.ok = true;
+  out.reason = 'auto';
+  out.lanUrl = fnas[0].url;
+  out.fingerprint = fnas[0].fingerprint;
+  return out;
 }
 
 /**
@@ -573,6 +673,8 @@ module.exports = {
   netGeneration,
   tlsFingerprint,
   identify,
+  adaptProtocol,
+  autoBind,
   discover,
   lastDiscoverResult,
   clearCache,

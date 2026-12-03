@@ -302,6 +302,78 @@ function fallbackFromLan(contents, failedUrl) {
   return true;
 }
 
+/* ── 自动探测绑定（3.4.3）──────────────────────────────────────
+   FN ID 登录后不再要求用户手动「扫描并绑定」：本机网段里只有一台飞牛时自动绑定，
+   扫到多台则不自动选（避免把别人家的 NAS 绑成自己的），交回设置页由用户确认。 */
+const AUTO_BIND_COOLDOWN = 5 * 60 * 1000;
+let autoBindBusy = null;
+let autoBindAt = 0;
+
+async function applyAutoBind(server, probe, rebind) {
+  const bound = await bindLan(server, probe.lanUrl);
+  if (!bound || bound.ok === false) {
+    return { ok: false, reason: (bound && bound.error) || 'bind-failed', candidates: probe.candidates };
+  }
+  const updated = unpackServer(bound);
+  broadcast('server:list-changed', store.listServers());
+  const lanUrl = (updated && updated.lanUrl) || probe.lanUrl;
+  log.info(`${rebind ? '内网地址已变更并自动改绑' : '自动绑定内网地址'}：${lanUrl}`);
+  return {
+    ok: true,
+    bound: true,
+    auto: true,
+    rebind: !!rebind,
+    lanUrl,
+    lanFingerprint: (updated && updated.lanFingerprint) || probe.fingerprint || '',
+    candidates: probe.candidates
+  };
+}
+
+async function autoBindRun(input) {
+  const server = (input.serverId && store.findServer(input.serverId)) || store.activeServer();
+  if (!server) return { ok: false, reason: 'no-server' };
+  const bound = String(server.lanUrl || '');
+  if (bound && !input.force) {
+    /* 已绑定：旧地址还通就不动；旧地址不通（换网络 / 换 IP）才重新探测，
+       而且新地址的设备身份指纹必须与绑定记录一致，否则一律不改绑 */
+    const alive = await lan.reachable(bound, 900);
+    if (alive) return { ok: true, bound: true, skipped: true, lanUrl: bound };
+    const probe = await lan.autoBind(server, { force: true });
+    if (!probe.ok) return { ok: false, reason: probe.reason, candidates: probe.candidates, list: probe.list };
+    const expected = String(server.lanFingerprint || '').toLowerCase();
+    if (!expected || String(probe.fingerprint || '').toLowerCase() !== expected) {
+      return { ok: false, reason: 'identity-mismatch', candidates: probe.candidates };
+    }
+    return applyAutoBind(server, probe, true);
+  }
+  const probe = await lan.autoBind(server, { force: Boolean(input.force) });
+  if (!probe.ok) return { ok: false, reason: probe.reason, candidates: probe.candidates, list: probe.list };
+  return applyAutoBind(server, probe, false);
+}
+
+/** 自动绑定入口：并发去重 + 冷却，避免反复全段扫描 */
+function autoBindOnce(payload) {
+  const input = payload || {};
+  if (autoBindBusy) return autoBindBusy;
+  if (!input.force && Date.now() - autoBindAt < AUTO_BIND_COOLDOWN) {
+    const server = (input.serverId && store.findServer(input.serverId)) || store.activeServer();
+    if (server && server.lanUrl) return Promise.resolve({ ok: true, bound: true, skipped: true, lanUrl: server.lanUrl });
+    return Promise.resolve({ ok: false, reason: 'cooldown' });
+  }
+  autoBindAt = Date.now();
+  autoBindBusy = autoBindRun(input).then(
+    (res) => {
+      autoBindBusy = null;
+      return res;
+    },
+    (err) => {
+      autoBindBusy = null;
+      return { ok: false, reason: (err && err.message) || 'error' };
+    }
+  );
+  return autoBindBusy;
+}
+
 function register() {
   /* 内网直连用的是 NAS 自签证书，Chromium 默认会拦下。
      这里只放行「用户确认绑定、且证书指纹与记录一致」的内网地址；指纹对不上一律不信任，
@@ -771,6 +843,30 @@ function register() {
     }
   });
 
+  /* 自动探测绑定：登录后静默识别本网段内的飞牛，只有唯一一台时才自动绑定。
+     关闭内网直连开关、或设备本身就不是 FN ID（已是纯 IP）时直接跳过。 */
+  ipcMain.handle('net:lan-auto', async (event, payload) => {
+    const input = payload || {};
+    if (store.getSettings().lanPrefer === false) return { ok: false, reason: 'lan-disabled' };
+    const server = (input.serverId && store.findServer(input.serverId)) || store.activeServer();
+    if (!server) return { ok: false, reason: 'no-server' };
+    if (!lan.isFnServer(server)) return { ok: false, reason: 'not-fn' };
+    return autoBindOnce(input);
+  });
+
+  /* 私网地址协议自适应：容器内页面、第三方服务在内网多为明文 http，
+     地址被写成 https 时统一纠正为实测可用的协议（优先 http） */
+  ipcMain.handle('net:local-adapt', async (event, payload) => {
+    const input = payload || {};
+    const url = String(input.url || '');
+    if (!url) return { ok: false, url: '', switched: false, reason: 'empty' };
+    try {
+      return await lan.adaptProtocol(url);
+    } catch (err) {
+      return { ok: false, url, switched: false, reason: (err && err.message) || 'error' };
+    }
+  });
+
   /* 容器应用（<容器hash>.<FN ID>.fnos.net）在内网是独立端口，打开标签前先向主进程换取内网地址。
      只有设备已绑定内网地址、且身份校验通过才会改写；取不到就返回 ok:false，渲染层继续用 FN Connect。 */
   ipcMain.handle('net:container-resolve', async (event, payload) => {
@@ -790,7 +886,14 @@ function register() {
         lanPrefer: settings.lanPrefer,
         force: Boolean(input.force)
       });
-      if (!hit || !hit.url) return { ok: false, reason: (hit && hit.routeReason) || 'miss' };
+      if (!hit || !hit.url) {
+        const reason = (hit && hit.routeReason) || 'miss';
+        /* 还没绑定内网地址时，顺手在后台把探测做掉（不阻塞这次打开），下次打开就直连了 */
+        if (reason === 'lan-unbound' || reason === 'lan-container-miss') {
+          autoBindOnce({ serverId: server.id }).catch(() => {});
+        }
+        return { ok: false, reason };
+      }
       log.info(`容器应用改走内网直连：${url} -> ${hit.url}`);
       return { ok: true, url: hit.url, origin: hit.origin, port: hit.port || 0 };
     } catch (err) {
@@ -1573,6 +1676,21 @@ function register() {
     else win.setFullScreen(false);
     broadcast('tab:fullscreen', { fullscreen: !!active });
   });
+
+  /* 启动后静默探测一次：FN ID 设备若还没绑内网地址，自动识别并绑定，用户无需手动操作 */
+  setTimeout(() => {
+    try {
+      const settings = store.getSettings();
+      if (settings.lanPrefer === false) return;
+      const server = store.activeServer();
+      if (!server || server.lanUrl) return;
+      autoBindOnce({}).then((res) => {
+        if (res && res.ok && res.auto) broadcast('lan:auto-bound', res);
+      }).catch(() => {});
+    } catch (err) {
+      /* 自动绑定失败不影响启动，用户仍可在设置页手动绑定 */
+    }
+  }, 2500);
 
   log.info('IPC 通道注册完成');
   return { ok: true };

@@ -282,6 +282,24 @@ function isFnContainerUrl(value) {
   }
 }
 
+/* 私网 / 局域网主机判定：这些地址统一按实测协议访问，
+   避免把只有明文 http 的容器端口当成 https 打开（页面会直接打不开）。 */
+const PRIVATE_HOST_RE = /^(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})$/;
+
+function isPrivateUrl(value) {
+  let parsed;
+  try {
+    parsed = new URL(String(value || ''));
+  } catch (err) {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  const host = String(parsed.hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+  if (!host) return false;
+  if (PRIVATE_HOST_RE.test(host)) return true;
+  return /\.(local|lan|home\.arpa|internal|localdomain)$/.test(host);
+}
+
 /* 向主进程要容器应用的内网地址：主进程会先校验设备身份，任何异常都回退 FN Connect */
 function resolveContainerUrl(url, hint) {
   const api = window.fnos && window.fnos.net;
@@ -681,6 +699,26 @@ function createTab(options) {
     }
   };
 
+  // 内网地址（含容器应用的独立端口、会话里恢复的历史地址）统一按实测协议加载：
+  // 局域网里的容器服务多数只有明文 http，被写成 https 时页面会直接打不开。
+  const loadLocal = (target) => {
+    const netApi = window.fnos && window.fnos.net;
+    if (!isPrivateUrl(target) || !netApi || !netApi.adaptProtocol) {
+      startLoad(target);
+      return;
+    }
+    netApi.adaptProtocol({ url: target }).then((hit) => {
+      if (state.tabs.indexOf(tab) < 0) return;
+      if (hit && hit.ok && hit.url && hit.url !== target) {
+        startLoad(hit.url);
+        return;
+      }
+      startLoad(target);
+    }).catch(() => {
+      if (state.tabs.indexOf(tab) >= 0) startLoad(target);
+    });
+  };
+
   // 容器应用（<容器hash>.<FN ID>.fnos.net）在内网是 NAS 上的独立端口，加载前先向主进程换取内网地址；
   // 换不到（设备没绑内网 / 身份不符 / 端口没找到）就照旧走 FN Connect，行为与之前一致。
   if (isFnContainerUrl(url) && window.fnos.net && window.fnos.net.resolveContainer) {
@@ -697,7 +735,7 @@ function createTab(options) {
       if (state.tabs.indexOf(tab) >= 0) startLoad(url);
     });
   } else {
-    startLoad(url);
+    loadLocal(url);
   }
 
   if (settings.activate !== false) activateTab(tab.id);
@@ -1349,6 +1387,25 @@ function bindIpc() {
   window.fnos.on('tab:crashed', () => toast('页面异常退出，请刷新重试', { type: 'error' }));
 }
 
+/* 内网直连自动探测：FN ID 登录后不再要求用户手动扫描绑定。
+   本机网段只有一台飞牛时自动绑定（绑定仍带 TLS 指纹），成功后下次打开直接走内网。 */
+function autoBindLan() {
+  const netApi = window.fnos && window.fnos.net;
+  if (!netApi || !netApi.lanAuto) return;
+  const server = state.server || {};
+  const host = String(server.url || '').replace(/^[a-z]+:\/\//i, '').split(/[/:?#]/)[0].toLowerCase();
+  if (!/(^|\.)(fnos\.net|5ddd\.com)$/.test(host)) return;
+  if (state.settings && state.settings.lanPrefer === false) return;
+  /* 已绑定也问一次：旧地址不通（换网 / 换 IP）时主进程会按指纹改绑，对不上就不动 */
+  netApi.lanAuto({}).then((res) => {
+    if (!res || !res.ok || !res.auto) return;
+    state.server = { ...state.server, lanUrl: res.lanUrl, lanFingerprint: res.lanFingerprint };
+    toast(res.rebind
+      ? `内网地址已自动更新为 ${res.lanUrl}`
+      : `已自动识别内网地址 ${res.lanUrl}，下次打开将直接走内网`, { duration: 6000 });
+  }).catch(() => {});
+}
+
 async function boot() {
   const config = await window.fnos.boot();
   state.config = config;
@@ -1385,6 +1442,9 @@ async function boot() {
   }
 
   if (state.tabs.length) activateTab(state.tabs[0].id);
+
+  /* 启动后静默探测内网设备：未绑定内网地址时自动识别并绑定，不再要求用户手动操作 */
+  autoBindLan();
 }
 
 boot().catch((err) => {

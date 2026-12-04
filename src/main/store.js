@@ -93,6 +93,9 @@ const DEFAULTS = {
   session: { tabs: [] },
   downloads: [],
   live: { sources: [], favorites: [] },
+  /* 容器应用「子域名 -> 内网端口」的已知映射：重启后复用，别因为标题对不上就回退 FN Connect */
+  containerMap: {},
+  portTables: {},
   vault: ''
 };
 
@@ -134,6 +137,8 @@ function init() {
   if (!state.live || typeof state.live !== 'object') state.live = { sources: [], favorites: [] };
   if (!Array.isArray(state.live.sources)) state.live.sources = [];
   if (!Array.isArray(state.live.favorites)) state.live.favorites = [];
+  if (!state.containerMap || typeof state.containerMap !== 'object' || Array.isArray(state.containerMap)) state.containerMap = {};
+  if (!state.portTables || typeof state.portTables !== 'object' || Array.isArray(state.portTables)) state.portTables = {};
   vault = secure.readBlob(state.vault);
   if (!secure.canEncrypt()) log.warn('系统安全存储不可用，凭据将以明文形式保存在本地配置中');
   return state;
@@ -334,6 +339,8 @@ function saveSessionTabs(list) {
       .map((row) => ({
         url: row.url,
         title: String(row.title || ''),
+        /* 标签用过的标题也存下来：容器应用重启后靠这些旧标题才能再一次认领内网端口 */
+        titles: Array.isArray(row.titles) ? row.titles.filter((item) => typeof item === 'string' && item).slice(0, 6) : [],
         kind: row.kind === 'app' ? 'app' : 'web',
         serverId: String(row.serverId || state.activeServerId || '')
       }))
@@ -380,6 +387,55 @@ function saveLive(patch) {
   return deepCopy(state.live);
 }
 
+/* 容器应用内网端口映射：只存已验证过的成功结果，条数封顶防止配置无限膨胀 */
+function readPortTables() {
+  return deepCopy(state.portTables || {});
+}
+
+/* 端口表落盘：端口发现是盲扫，重启后重扫既慢又容易被打回 FN Connect，能复用就复用 */
+function savePortTables(map) {
+  if (!map || typeof map !== 'object') return readPortTables();
+  const out = {};
+  let count = 0;
+  Object.keys(map).forEach((lanHost) => {
+    if (count >= 20) return;
+    const table = map[lanHost];
+    if (!lanHost || !table || !Array.isArray(table.entries)) return;
+    const entries = table.entries
+      .slice(0, 200)
+      .map((item) => ({ port: Number(item && item.port) || 0, title: String((item && item.title) || '') }))
+      .filter((item) => item.port > 0 && item.title);
+    if (!entries.length) return;
+    out[lanHost] = { complete: Boolean(table.complete), entries };
+    count += 1;
+  });
+  state.portTables = out;
+  persist();
+  return out;
+}
+
+function readContainerMap() {
+  return deepCopy(state.containerMap || {});
+}
+
+function saveContainerMap(map) {
+  if (!map || typeof map !== 'object') return readContainerMap();
+  const out = {};
+  let count = 0;
+  Object.keys(map).forEach((key) => {
+    if (count >= 200) return;
+    const item = map[key] || {};
+    const lanHost = String(item.lanHost || '').trim();
+    const port = Number(item.port) || 0;
+    if (!lanHost || !port) return;
+    out[key] = { lanHost, port, title: String(item.title || '').slice(0, 120) };
+    count += 1;
+  });
+  state.containerMap = out;
+  persist();
+  return deepCopy(out);
+}
+
 module.exports = {
   init, persist, get, getSettings, patchSettings,
   normalizeUrl, parseTarget: addr.parseTarget, resolveServerInput: addr.resolveServerInput,
@@ -388,5 +444,6 @@ module.exports = {
   vaultGet, vaultSet, vaultClear, vaultStatus,
   saveSessionTabs, readSessionTabs, saveWindowState,
   saveDownloads, readDownloads, readLive, saveLive,
+  readContainerMap, saveContainerMap, readPortTables, savePortTables,
   DEFAULTS
 };

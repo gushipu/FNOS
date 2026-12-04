@@ -301,11 +301,36 @@ function isPrivateUrl(value) {
 }
 
 /* 向主进程要容器应用的内网地址：主进程会先校验设备身份，任何异常都回退 FN Connect */
-function resolveContainerUrl(url, hint) {
+/* 页面标题是认领内网端口的唯一线索，但标题可能被用户改过、也可能被页面中途改过，
+   所以把「本次传入标题 + 标签历史标题」一起交给主进程，任一对得上就算命中 */
+function containerHints(hint, extraHints) {
+  const out = [];
+  const push = (value) => {
+    const text = String(value || '').trim();
+    if (!text || text === '加载中…' || text === '桌面') return;
+    if (out.indexOf(text) >= 0) return;
+    if (out.length >= 4) return;
+    out.push(text);
+  };
+  push(hint);
+  (Array.isArray(extraHints) ? extraHints : []).forEach(push);
+  return out;
+}
+
+function rememberTabTitle(tab, title) {
+  if (!tab || !Array.isArray(tab.titles)) return;
+  const text = String(title || '').trim();
+  if (!text || text === '加载中…') return;
+  if (tab.titles.indexOf(text) >= 0) return;
+  tab.titles.unshift(text);
+  if (tab.titles.length > 6) tab.titles.length = 6;
+}
+
+function resolveContainerUrl(url, hint, extraHints) {
   const api = window.fnos && window.fnos.net;
   if (!api || !api.resolveContainer) return Promise.resolve('');
   const server = state.server || {};
-  return api.resolveContainer({ url, title: String(hint || ''), serverId: server.id || '' })
+  return api.resolveContainer({ url, title: String(hint || ''), titles: containerHints(hint, extraHints), serverId: server.id || '' })
     .then((res) => (res && res.ok && res.url ? { url: String(res.url), origin: String(res.origin || '') } : ''))
     .catch(() => '');
 }
@@ -523,6 +548,8 @@ function createTab(options) {
     kind,
     baseUrl: kind === 'desktop' ? url : '',
     title: settings.title || (kind === 'desktop' ? '桌面' : '加载中…'),
+    /* 这个标签用过的标题：容器应用的内网端口靠页面标题认领，标题被改过时还得靠旧标题兜底 */
+    titles: Array.isArray(settings.titles) ? settings.titles.filter((item) => typeof item === 'string' && item).slice(0, 6) : [],
     favicon: '',
     loading: true,
     zoom: 1,
@@ -586,6 +613,7 @@ function createTab(options) {
   view.addEventListener('page-title-updated', (event) => {
     if (event && event.title) {
       tab.title = event.title;
+      rememberTabTitle(tab, event.title);
       renderTabs();
       updateWindowTitle();
       saveSession();
@@ -722,7 +750,7 @@ function createTab(options) {
   // 容器应用（<容器hash>.<FN ID>.fnos.net）在内网是 NAS 上的独立端口，加载前先向主进程换取内网地址；
   // 换不到（设备没绑内网 / 身份不符 / 端口没找到）就照旧走 FN Connect，行为与之前一致。
   if (isFnContainerUrl(url) && window.fnos.net && window.fnos.net.resolveContainer) {
-    resolveContainerUrl(url, settings.title || tab.title).then((target) => {
+    resolveContainerUrl(url, settings.title || tab.title, [tab.title].concat(tab.titles || [])).then((target) => {
       if (state.tabs.indexOf(tab) < 0) return;
       if (target && target.url) {
         tab.lanOrigin = target.origin || '';
@@ -786,7 +814,7 @@ function saveSession() {
   state.sessionTimer = setTimeout(() => {
     const list = state.tabs
       .filter((tab) => tab.kind !== 'desktop')
-      .map((tab) => ({ url: tab.url, title: tab.title, kind: 'app' }));
+      .map((tab) => ({ url: tab.url, title: tab.title, titles: tab.titles || [], kind: 'app' }));
     window.fnos.session.save(list);
   }, 700);
 }
@@ -1437,7 +1465,7 @@ async function boot() {
   if (state.settings.restoreTabs !== false && Array.isArray(config.sessionTabs)) {
     config.sessionTabs.forEach((item) => {
       if (!item || !item.url || item.url === state.baseUrl) return;
-      createTab({ url: item.url, title: item.title || '', kind: 'app', activate: false });
+      createTab({ url: item.url, title: item.title || '', titles: Array.isArray(item.titles) ? item.titles : [], kind: 'app', activate: false });
     });
   }
 

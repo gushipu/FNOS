@@ -468,15 +468,17 @@ async function adaptProtocol(input) {
  */
 async function verifyIdentity(server, lanUrl, expected) {
   const gen = netGeneration();
-  const key = `${(server && server.id) || ''}|${lanUrl}`;
-  const cached = probeCache.get(key);
-  if (cached && cached.gen === gen && Date.now() - cached.at < CACHE_TTL) return cached;
   const protocol = protocolOf(lanUrl);
   const expect = typeof expected === 'string'
     ? { fingerprint: expected, deviceId: '' }
     : (expected || {});
   const wantFingerprint = String(expect.fingerprint || '').toLowerCase();
   const wantDeviceId = String(expect.deviceId || '').toLowerCase();
+  /* 缓存键必须带上身份锚：同一地址在不同调用方可能锚定设备标识或证书指纹，
+     共用一份缓存会变成“谁先探测谁说了算”，端口页与主站结论互相打架 */
+  const key = `${(server && server.id) || ''}|${lanUrl}|${wantDeviceId}|${wantFingerprint}`;
+  const cached = probeCache.get(key);
+  if (cached && cached.gen === gen && Date.now() - cached.at < CACHE_TTL) return cached;
   const alive = await reachable(lanUrl, PROBE_TIMEOUT);
   let fingerprint = '';
   let deviceId = '';
@@ -739,20 +741,28 @@ async function resolveContainer(server, containerUrl, options) {
     base.routeReason = 'lan-unbound';
     return base;
   }
-  const expected = String(server.lanFingerprint || '').toLowerCase();
-  const identity = await verifyIdentity(server, lanUrl, expected);
+  /* 身份锚必须与主站路由一致：设备标识优先、证书指纹兜底。
+     只拿指纹去比，会让“证书换过、设备没换”的 NAS 在端口页被判成身份不符而回退 FN ID */
+  const expectedFingerprint = String(server.lanFingerprint || '').toLowerCase();
+  const expectedDeviceId = String(server.lanDeviceId || '').toLowerCase();
+  const hasAnchor = Boolean(expectedDeviceId || expectedFingerprint);
+  const identity = await verifyIdentity(server, lanUrl, {
+    fingerprint: expectedFingerprint,
+    deviceId: expectedDeviceId
+  });
   if (!identity.alive) {
     base.routeReason = 'lan-offline';
     return base;
   }
   if (!identity.identityOk) {
-    base.routeReason = expected ? 'lan-identity-mismatch' : 'lan-unconfirmed';
+    base.routeReason = hasAnchor ? 'lan-identity-mismatch' : 'lan-unconfirmed';
     return base;
   }
   const hit = await containers.resolve({
     lanUrl,
     containerUrl,
     hintTitle: opts.hintTitle,
+    hintTitles: opts.hintTitles,
     force: opts.force
   });
   if (!hit || !hit.ok) {

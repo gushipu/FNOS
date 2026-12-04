@@ -412,6 +412,19 @@ function autoBindOnce(payload) {
 }
 
 function register() {
+  /* 回灌上次记住的「容器子域名 -> 内网端口」，端口发现靠页面标题匹配，
+     标题拿不到时容易白扫一轮再回退 FN Connect，有历史映射就能直接复用。 */
+  try {
+    const known = store.readContainerMap();
+    const count = containers.hydrate(known);
+    if (count) log.info(`已载入 ${count} 个容器应用内网端口映射`);
+    /* 端口表也一起回灌：盲扫是最不可靠的一环，扫过一遍的端口表不该随程序重启就丢 */
+    const tableCount = containers.hydrateTables(store.readPortTables());
+    if (tableCount) log.info(`已载入 ${tableCount} 台 NAS 的端口表`);
+  } catch (err) {
+    log.warn('载入容器端口映射失败', err && err.message);
+  }
+
   /* 内网直连用的是 NAS 自签证书，Chromium 默认会拦下。
      这里只放行「用户确认绑定、且证书指纹与记录一致」的内网地址；指纹对不上一律不信任，
      所以同一个 IP 后面换了另一台设备时，连接会直接失败并回退 FN 通道，不会静默连到别人的 NAS。 */
@@ -942,20 +955,30 @@ function register() {
       if (settings.lanPrefer === false) return { ok: false, reason: 'lan-disabled' };
       const server = (input.serverId && store.findServer(input.serverId)) || store.activeServer();
       if (!server) return { ok: false, reason: 'no-server' };
+      const startedAt = Date.now();
       const hit = await lan.resolveContainer(server, url, {
         hintTitle: input.title,
+        hintTitles: Array.isArray(input.titles) ? input.titles : [],
         lanPrefer: settings.lanPrefer,
         force: Boolean(input.force)
       });
       if (!hit || !hit.url) {
         const reason = (hit && hit.routeReason) || 'miss';
+        /* 回退 FN Connect 时把现场写进日志：端口页换不出去，到底是没绑定、身份不符，还是标题没对上 */
+        log.warn(`容器应用未改走内网直连：${url} reason=${reason} title=${String(input.title || '')} cost=${Date.now() - startedAt}ms`);
         /* 还没绑定内网地址时，顺手在后台把探测做掉（不阻塞这次打开），下次打开就直连了 */
         if (reason === 'lan-unbound' || reason === 'lan-container-miss') {
           autoBindOnce({ serverId: server.id }).catch(() => {});
         }
         return { ok: false, reason };
       }
-      log.info(`容器应用改走内网直连：${url} -> ${hit.url}`);
+      log.info(`容器应用改走内网直连：${url} -> ${hit.url}（${Date.now() - startedAt}ms）`);
+      try {
+        store.saveContainerMap(containers.hitsSnapshot());
+        store.savePortTables(containers.tableSnapshot());
+      } catch (err) {
+        log.warn('保存容器端口映射失败', err && err.message);
+      }
       return { ok: true, url: hit.url, origin: hit.origin, port: hit.port || 0 };
     } catch (err) {
       log.error('容器应用内网直连解析失败', err && err.message);

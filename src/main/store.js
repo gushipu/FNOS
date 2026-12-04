@@ -403,7 +403,12 @@ function savePortTables(map) {
     if (!lanHost || !table || !Array.isArray(table.entries)) return;
     const entries = table.entries
       .slice(0, 200)
-      .map((item) => ({ port: Number(item && item.port) || 0, title: String((item && item.title) || '') }))
+      .map((item) => ({
+        port: Number(item && item.port) || 0,
+        title: String((item && item.title) || ''),
+        /* 端口上的协议要跟着落盘：https 容器端口回灌成 http 会直接打开失败 */
+        protocol: item && item.protocol === 'https' ? 'https' : 'http'
+      }))
       .filter((item) => item.port > 0 && item.title);
     if (!entries.length) return;
     out[lanHost] = { complete: Boolean(table.complete), entries };
@@ -428,7 +433,13 @@ function saveContainerMap(map) {
     const lanHost = String(item.lanHost || '').trim();
     const port = Number(item.port) || 0;
     if (!lanHost || !port) return;
-    out[key] = { lanHost, port, title: String(item.title || '').slice(0, 120) };
+    out[key] = {
+      lanHost,
+      port,
+      title: String(item.title || '').slice(0, 120),
+      /* 命中缓存的协议也要落盘，否则重启后 https 容器会被按 http 打开 */
+      protocol: item.protocol === 'https' ? 'https' : 'http'
+    };
     count += 1;
   });
   state.containerMap = out;

@@ -14,12 +14,15 @@
  *   3. 用标签标题（应用名）匹配页面标题，命中即停；
  *   4. 结果按 NAS 缓存成「端口表」，同一台 NAS 上的多个容器共用一次扫描。
  *
- * 安全边界：本模块只负责「找端口」，是否允许直连由 lan.js 的身份校验决定；
- * 不对 https 自签端口放宽证书校验（那需要用户确认过的指纹），这类端口直接排除。
+ * 安全边界：本模块只负责「找端口」，是否允许直连由 lan.js 的身份校验决定。
+ * https 容器端口同样纳入发现：明文探一次，对端回 400 或直接断连时再用 TLS 探标题。
+ * 自签证书不在这里放宽，直连时由 ipc.js 的 certificate-error 按「已验证的容器端口」放行，
+ * 没通过身份校验的 NAS 根本走不到这一步。
  */
 
 const net = require('node:net');
 const http = require('node:http');
+const https = require('node:https');
 
 const addr = require('./addr');
 
@@ -49,10 +52,20 @@ const SCAN_DEADLINE = 20000;
 const SCAN_BUDGET = 25000;
 const SCAN_ROUNDS = 2;
 const TABLE_TTL = 10 * 60 * 1000;
-const MISS_TTL = 3 * 60 * 1000;
+/* 失败缓存只压 30 秒：端口没找到多半是这一轮扫描被本机网络抖动打掉，
+   压 3 分钟会把「下一次打开就能直连」的窗口一起关掉 */
+const MISS_TTL = 30 * 1000;
+/* 「这一轮没扫完」的短缓存：既不让标签每次打开都干等二十几秒，
+   也不把没扫完的结论当成「确实没有端口」保留整个 MISS_TTL */
+const INCOMPLETE_TTL = 15 * 1000;
 /* 两次全量扫描的最小间隔：连续猛扫会让本机内核把新连接丢在门口，
-   结果就是"刚扫到过的端口，第二次扫反而扫不到"，白白回退 FN Connect */
+   结果就是"刚扫到过的端口，第二次扫反而扫不到"，白白回退 FN Connect。
+   这只管节奏；多个标签同时开容器页时的并发，由下面的扫描队列串起来 */
 const SCAN_GAP = 6000;
+/* 复核轮的保底时间：前面的补探会吃掉一段预算，给复核轮留够，否则它会在半途被截断 */
+const RESWEEP_BUDGET = 12000;
+/* 已验证的容器端口信任窗口：端口是刚扫出来且校验过内容的，窗口内允许跳过自签证书拦截 */
+const TRUST_TTL = 10 * 60 * 1000;
 /* 扫描顺序：容器最常用的高位段在前，命中就能立刻停 */
 const PORT_ORDER = [[49152, 65535], [3000, 10000], [49151, 10001], [2999, 1]];
 
@@ -60,6 +73,8 @@ const PORT_ORDER = [[49152, 65535], [3000, 10000], [49151, 10001], [2999, 1]];
 const tables = new Map();
 /* 按容器子域名缓存的命中结果：key = 容器 host */
 const hits = new Map();
+/* 已验证的容器直连端口：key = `<主机>:<端口>`，value = 信任到期时间 */
+const trusted = new Map();
 /* 上一次全量扫描的开始时间，用来压住连续扫描 */
 let lastScanAt = 0;
 
@@ -179,9 +194,22 @@ async function probePort(host, port, timeout) {
   return false;
 }
 
-/** 取某个端口的页面标题；明文打到 https 端口时 nginx 会回 400，这类端口不参与直连 */
-function sniffPort(host, port, timeout) {
-  const wait = Number(timeout) > 0 ? Number(timeout) : SNIFF_TIMEOUT;
+/* 取一个端口上应用页面的标题：明文先探，对端只认 TLS 时再补一次 TLS 探测 */
+function requestTitle(options) {
+  const opts = options || {};
+  const wait = Number(opts.timeout) > 0 ? Number(opts.timeout) : SNIFF_TIMEOUT;
+  const client = opts.secure ? https : http;
+  const protocol = opts.secure ? 'https' : 'http';
+  const requestOptions = {
+    host: opts.host,
+    port: opts.port,
+    path: '/',
+    method: 'GET',
+    timeout: wait,
+    headers: { 'User-Agent': 'fnos-desktop/container-probe', Accept: 'text/html' }
+  };
+  /* 只为抓标题：容器反代的自签证书在这里不做信任判断，信任由直连时的 certificate-error 决定 */
+  if (opts.secure) requestOptions.rejectUnauthorized = false;
   return new Promise((resolve) => {
     let settled = false;
     const finish = (result) => {
@@ -191,18 +219,12 @@ function sniffPort(host, port, timeout) {
     };
     let request;
     try {
-      request = http.request({
-        host,
-        port,
-        path: '/',
-        method: 'GET',
-        timeout: wait,
-        headers: { 'User-Agent': 'fnos-desktop/container-probe', Accept: 'text/html' }
-      }, (res) => {
+      request = client.request(requestOptions, (res) => {
         const status = Number(res.statusCode) || 0;
-        if (status === 400) {
+        /* 明文打到 TLS 端口、TLS 打到明文端口，对端都直接回 400/426：不读正文，交给另一种协议再探 */
+        if (status === 400 || status === 426) {
           res.resume();
-          finish({ port, protocol: 'https', status, title: '' });
+          finish({ port: opts.port, protocol, rejected: true, status, title: '' });
           return;
         }
         let body = '';
@@ -210,7 +232,7 @@ function sniffPort(host, port, timeout) {
         res.on('data', (chunk) => {
           if (body.length < 16384) body += chunk;
         });
-        res.on('end', () => finish({ port, protocol: 'http', status, title: titleOf(body) }));
+        res.on('end', () => finish({ port: opts.port, protocol, rejected: false, status, title: titleOf(body) }));
         res.on('error', () => finish(null));
       });
     } catch (err) {
@@ -224,6 +246,51 @@ function sniffPort(host, port, timeout) {
     request.on('error', () => finish(null));
     request.end();
   });
+}
+
+/**
+ * 取某个端口的页面标题。
+ * 明文先探：拿到标题就是普通 http 容器；对端只认 TLS 时明文会回 400，或被直接断连，
+ * 这两种情况再补一次 TLS 探测。3.4.5 之前 https 容器端口在这里就被丢掉了，
+ * 结果这类容器永远只能回退 FN Connect。
+ */
+async function sniffPort(host, port, timeout) {
+  const plain = await requestTitle({ secure: false, host, port, timeout });
+  if (plain && !plain.rejected && plain.title) return plain;
+  const secure = await requestTitle({ secure: true, host, port, timeout });
+  if (secure && !secure.rejected && secure.title) return secure;
+  /* TLS 拿到响应但没有标题：仍记为 https 端口，交给内容校验兜底，别当它不存在 */
+  if (secure && !secure.rejected) return secure;
+  return plain;
+}
+
+/* 明显不是容器应用的页面：默认页、网关错误页、占位页。
+   标题常带尾巴（「Welcome to nginx!」），所以结尾标点一律不挑；同类默认页统一收进来，
+   否则唯一端口兜底会把标签送到这台 NAS 上占着端口的反代默认页。 */
+const PLACEHOLDER_TITLE = /^(?:welcome to (?:nginx|openresty|tengine|apache)[!.]?|iis windows server|apache2.*default page|apache http server test page|test page|it works[!.]?|index of \/|400 bad request|401 unauthorized|403 forbidden|404 not found|500 internal server error|502 bad gateway|503 service unavailable|bad gateway|service unavailable|error)$/i;
+
+/**
+ * 唯一端口兜底前的内容校验。
+ * 标题对不上时，至少要确认这个端口上跑的是「一个能打开的应用页面」，
+ * 而不是路由器管理页、反代默认页或错误页 —— 端口被别的服务占用时，
+ * 唯一兜底会把标签直接带到错误的服务上，比回退 FN Connect 更糟。
+ * @returns {Promise<boolean>}
+ */
+async function verifyCandidate(lanHost, entry, hints) {
+  if (!entry || !entry.port) return false;
+  const info = await sniffPort(lanHost, entry.port, SNIFF_TIMEOUT);
+  if (!info) return false;
+  const status = Number(info.status) || 0;
+  if (status >= 500) return false;
+  const title = String(info.title || '');
+  if (title && isFnosMain(title)) return false;
+  if (title && PLACEHOLDER_TITLE.test(title)) return false;
+  /* 无标题的容器很常见（纯前端首页、登录跳转），状态码正常就放行 */
+  if (!title) return status > 0;
+  const list = Array.isArray(hints) ? hints : [];
+  if (!list.length) return true;
+  /* 有候选标题但对不上：这个端口八成是别的应用，不做唯一兜底 */
+  return matchAny(list, title);
 }
 
 function freshTable(lanHost) {
@@ -245,20 +312,75 @@ function hitOf(table, hints) {
   return matched[0];
 }
 
-/**
- * 扫描一台 NAS 的端口表。带 hint 时命中即停（表标记为不完整），不带 hint 时扫完全量。
- * 首轮只扫容器常驻段（core），判「有没有」够用；要判「确实没有」时由调用方补全表复核。
- * @returns {Promise<{entries:Array, complete:boolean, cursor:number, hit:object|null}>}
- */
-function waitScanSlot() {
-  const wait = SCAN_GAP - (Date.now() - lastScanAt);
-  if (wait > 0) return new Promise((done) => setTimeout(done, wait)).then(() => { lastScanAt = Date.now(); });
-  lastScanAt = Date.now();
-  return Promise.resolve();
+/* 扫描队列：多个标签同时打开容器应用时，各自守着一个「最小间隔」仍会并发猛扫，
+   把本机内核的 SYN 队列打满，结果两边都扫不到、整片回退 FN Connect。
+   这里改成进程内单队列：同一时刻只跑一个扫描，后来的排在前一个后面，按节奏依次开始。 */
+const scanQueue = [];
+let scanBusy = false;
+
+function scanDelay(ms) {
+  return new Promise((done) => setTimeout(done, ms));
 }
 
+function pumpScanQueue() {
+  if (scanBusy) return;
+  scanBusy = true;
+  (async () => {
+    try {
+      while (scanQueue.length) {
+        const item = scanQueue.shift();
+        try {
+          item.resolve(await item.task());
+        } catch (err) {
+          item.reject(err);
+        }
+      }
+    } finally {
+      scanBusy = false;
+    }
+  })();
+}
+
+/* 排队拿一个扫描位：task 内部完成真正的扫描，队列保证同一时刻只有一个扫描在跑 */
+function withScanSlot(task) {
+  return new Promise((resolve, reject) => {
+    scanQueue.push({ task, resolve, reject });
+    pumpScanQueue();
+  });
+}
+
+/* 真正开扫前压一次节奏，只等一次不叠加 */
+async function waitScanGap() {
+  const wait = SCAN_GAP - (Date.now() - lastScanAt);
+  if (wait > 0) await scanDelay(wait);
+  lastScanAt = Date.now();
+}
+
+/**
+ * 首轮扫描（容器常驻段）。
+ * 进队列后先看一眼端口表：排队期间别的标签可能已经把这台 NAS 扫出来，命中就不必再扫一遍。
+ * 扫完后立刻并入共享端口表，后面的标签直接复用，不必把同一台 NAS 从零再扫一遍。
+ */
 function scanHost(lanHost, hints) {
-  return waitScanSlot().then(() => scanHostNow(lanHost, hints, { core: true }));
+  return withScanSlot(async () => {
+    const reuse = freshTable(lanHost);
+    const ready = hitOf(reuse, hints);
+    if (ready) return { entries: reuse.entries.slice(), complete: Boolean(reuse.complete), cursor: 0, hit: ready };
+    await waitScanGap();
+    const scanned = await scanHostNow(lanHost, hints, { core: true });
+    const base = tables.get(lanHost);
+    const entries = base && Array.isArray(base.entries) ? base.entries.slice() : [];
+    (scanned.entries || []).forEach((item) => {
+      if (!entries.some((exist) => exist.port === item.port)) entries.push(item);
+    });
+    /* 只并端口，不改 complete：首轮只扫常驻段，扫完不等于整表看过 */
+    tables.set(lanHost, {
+      at: Date.now(),
+      entries,
+      complete: Boolean(base && base.complete)
+    });
+    return scanned;
+  });
 }
 
 /**
@@ -279,12 +401,13 @@ async function resniffPorts(lanHost, ports, hints) {
       let info = null;
       for (let attempt = 0; attempt <= SNIFF_RETRY; attempt += 1) {
         info = await sniffPort(lanHost, port, RESNIFF_TIMEOUT);
-        if (info && info.protocol === 'http' && info.title) break;
+        if (info && info.title) break;
       }
-      if (!info || info.protocol !== 'http' || !info.title || isFnosMain(info.title)) continue;
-      entries.push({ port, title: info.title });
+      if (!info || !info.title || isFnosMain(info.title)) continue;
+      const entry = { port, title: info.title, protocol: info.protocol === 'https' ? 'https' : 'http' };
+      entries.push(entry);
       if (matchAny(hints, info.title)) {
-        hit = { port, title: info.title };
+        hit = entry;
         return;
       }
     }
@@ -347,10 +470,11 @@ function scanHostNow(lanHost, hints, options) {
         if (unreadable.length < RESNIFF_LIMIT) unreadable.push(port);
         continue;
       }
-      if (info.protocol !== 'http' || !info.title || isFnosMain(info.title)) continue;
-      keep({ port, title: info.title });
+      if (!info.title || isFnosMain(info.title)) continue;
+      const entry = { port, title: info.title, protocol: info.protocol === 'https' ? 'https' : 'http' };
+      keep(entry);
       if (matchAny(hints, info.title)) {
-        hit = { port, title: info.title };
+        hit = entry;
         state.stop = true;
         return;
       }
@@ -397,18 +521,24 @@ async function resolve(options) {
   if (!lanHost) return { ok: false, reason: 'bad-lan' };
 
   const suffix = `${target.pathname || '/'}${target.search || ''}`;
-  const build = (item) => ({
-    ok: true,
-    origin: `http://${lanHost}:${item.port}`,
-    url: `http://${lanHost}:${item.port}${suffix}`,
-    port: item.port,
-    title: item.title,
-    protocol: 'http'
-  });
+  const build = (item) => {
+    /* 端口上跑的是 http 还是 https 由探测结果决定：写死 http 会让 https 容器打开后只看到 400 页 */
+    const protocol = item && item.protocol === 'https' ? 'https' : 'http';
+    const origin = `${protocol}://${lanHost}:${item.port}`;
+    trust(lanHost, item.port);
+    return {
+      ok: true,
+      origin,
+      url: `${origin}${suffix}`,
+      port: item.port,
+      title: item.title,
+      protocol
+    };
+  };
 
   const cached = hits.get(containerHost);
-  if (!opts.force && cached && cached.lanHost === lanHost && Date.now() - cached.at < (cached.ok ? TABLE_TTL : MISS_TTL)) {
-    if (!cached.ok) return { ok: false, reason: 'port-not-found' };
+  if (!opts.force && cached && cached.lanHost === lanHost && Date.now() - cached.at < (cached.ok ? TABLE_TTL : (cached.ttl || MISS_TTL))) {
+    if (!cached.ok) return { ok: false, reason: cached.reason || 'port-not-found' };
     /* 命中缓存也要确认端口还活着：容器重建后端口会变，别把标签带到已经废弃的端口上 */
     if (await probePort(lanHost, cached.entry.port, CONNECT_TIMEOUT)) return build(cached.entry);
     hits.delete(containerHost);
@@ -421,11 +551,27 @@ async function resolve(options) {
   let matched = hitOf(table, hints);
   if (!matched && !hints.length) {
     /* 没有标题就没有认领端口的依据：全量扫完也分不清哪个端口是这个容器，
-       白等二十秒再回退 FN Connect 不如直接回退，端口表里只有一个端口时才认它 */
-    if (table && table.entries.length === 1) matched = table.entries[0];
+       白等二十秒再回退 FN Connect 不如直接回退；端口表里只有一个端口时，
+       仍要先做内容校验，别把标签带到占了这个端口的别的服务上 */
+    if (table && table.entries.length === 1 && (await verifyCandidate(lanHost, table.entries[0], hints))) {
+      matched = table.entries[0];
+    }
   } else if (!matched) {
     const budget = Date.now() + SCAN_BUDGET;
     let scanned = await scanHost(lanHost, hints);
+    /* 排队期间别的标签可能已经把结果写进共享端口表：先按共享表判一次，命中就不必再复核一轮 */
+    if (!scanned.hit) {
+      const shared = freshTable(lanHost);
+      const sharedHit = hitOf(shared, hints);
+      if (sharedHit) {
+        scanned = {
+          entries: Array.isArray(shared.entries) ? shared.entries.slice() : [],
+          complete: Boolean(shared.complete),
+          cursor: 0,
+          hit: sharedHit
+        };
+      }
+    }
     const merged = table ? table.entries.slice() : [];
     const mergeIn = (source) => {
       (source || []).forEach((item) => {
@@ -442,14 +588,41 @@ async function resolve(options) {
     let swept = false;
     while (!scanned.hit && rounds < SCAN_ROUNDS && Date.now() < budget) {
       rounds += 1;
-      /* 复核轮的时间下限要单独保底：前面的补探已经吃掉一段预算，
-         如果直接按剩余预算收紧，复核轮会走到一半被截断，结果又是「没扫完」 */
-      const left = Math.max(12000, budget - Date.now());
-      scanned = await scanHostNow(lanHost, hints, {
-        /* 整表快扫复核：捞回被整轮丢包丢掉的端口，同时把「确实没有」的依据凑齐 */
-        seedEntries: merged,
-        fast: true,
-        budget: left
+      /* 等队列位的这段时间里，前面那个标签可能已经扫出来了：命中就不必再复核 */
+      const shared = freshTable(lanHost);
+      const sharedHit = !scanned.hit ? hitOf(shared, hints) : null;
+      if (sharedHit) {
+        scanned = {
+          entries: Array.isArray(shared.entries) ? shared.entries.slice() : [],
+          complete: Boolean(shared.complete),
+          cursor: 0,
+          hit: sharedHit
+        };
+        break;
+      }
+      scanned = await withScanSlot(async () => {
+        /* 排队等掉的时间要从本轮预算里扣；复核轮另外保底 12 秒，
+           否则排在前面的标签一慢，复核轮就在半途被截断，结果又是「没扫完」 */
+        await waitScanGap();
+        const left = Math.max(RESWEEP_BUDGET, budget - Date.now());
+        const sweptNow = await scanHostNow(lanHost, hints, {
+          /* 整表快扫复核：捞回被整轮丢包丢掉的端口，同时把「确实没有」的依据凑齐 */
+          seedEntries: merged,
+          fast: true,
+          budget: left
+        });
+        /* 复核结果也立刻并入共享端口表，排队等着的其它标签可以直接复用 */
+        const base = tables.get(lanHost);
+        const entries = base && Array.isArray(base.entries) ? base.entries.slice() : [];
+        (sweptNow.entries || []).forEach((item) => {
+          if (!entries.some((exist) => exist.port === item.port)) entries.push(item);
+        });
+        tables.set(lanHost, {
+          at: Date.now(),
+          entries,
+          complete: Boolean(base && base.complete) || Boolean(sweptNow.complete)
+        });
+        return sweptNow;
       });
       if (scanned.complete) swept = true;
       mergeIn(scanned.entries);
@@ -461,12 +634,26 @@ async function resolve(options) {
     };
     tables.set(lanHost, table);
     matched = scanned.hit || hitOf(table, hints);
-    /* 标题对不上但只有唯一一个非主站端口时，认为它就是该容器应用 */
-    if (!matched && !hints.length && table.entries.length === 1) matched = table.entries[0];
-    if (!matched && hints.length && table.complete && table.entries.length === 1) matched = table.entries[0];
-    /* 还有端口没扫完就不写失败缓存：把「没来得及扫」当成「不存在」，
-       会让接下来 3 分钟内的打开直接走 FN Connect */
+    /* 标题对不上但整台 NAS 只有一个非主站端口时，也要先验内容再认领：
+       这个端口被路由器、反代默认页或别的服务占着，唯一兜底就会把标签带错门 */
+    if (!matched && table.entries.length === 1 && (!hints.length || table.complete)) {
+      const only = table.entries[0];
+      if (await verifyCandidate(lanHost, only, hints)) matched = only;
+    }
+    /* 还有端口没扫完就不写「确实没有」的失败缓存：把「没来得及扫」当成「不存在」，
+       会让接下来 3 分钟内的打开直接走 FN Connect。
+       但也不能不记：同一台机器刚扫完二十五秒还是没扫完时，紧接着再打开一次，
+       重来一轮完整扫描只会让用户再干等一遍。这里单独记一条 15 秒的「没扫完」短缓存，
+       过期后自动重新完整扫描，既不吃掉可用窗口，也不让重复打开白等。 */
     if (!matched && !swept) {
+      hits.set(containerHost, {
+        at: Date.now(),
+        lanHost,
+        ok: false,
+        entry: null,
+        reason: 'port-scan-incomplete',
+        ttl: INCOMPLETE_TTL
+      });
       return { ok: false, reason: 'port-scan-incomplete' };
     }
   }
@@ -476,8 +663,44 @@ async function resolve(options) {
     return { ok: false, reason: 'port-not-found' };
   }
 
-  hits.set(containerHost, { at: Date.now(), lanHost, ok: true, entry: { port: matched.port, title: matched.title } });
+  hits.set(containerHost, {
+    at: Date.now(),
+    lanHost,
+    ok: true,
+    entry: { port: matched.port, title: matched.title, protocol: matched.protocol === 'https' ? 'https' : 'http' }
+  });
   return build(matched);
+}
+
+/* 已验证容器端口的信任键：同一台主机上容器端口各不相同，按 host:port 记 */
+function trustKey(host, port) {
+  return `${String(host || '').toLowerCase().trim()}:${Number(port) || 0}`;
+}
+
+/**
+ * 记住「这个内网主机:端口」是刚扫出来并确认过内容的容器入口。
+ * ipc.js 的 certificate-error 只对这里记过的端口跳过自签证书拦截；
+ * 端口没被本模块认领过，仍按原来的设备标识/指纹校验走。
+ */
+function trust(host, port) {
+  const key = trustKey(host, port);
+  if (!host || !Number(port)) return;
+  const now = Date.now();
+  trusted.forEach((expireAt, exist) => {
+    if (expireAt <= now) trusted.delete(exist);
+  });
+  trusted.set(key, now + TRUST_TTL);
+}
+
+function isTrusted(host, port) {
+  const key = trustKey(host, port);
+  const expireAt = trusted.get(key) || 0;
+  if (!expireAt) return false;
+  if (expireAt <= Date.now()) {
+    trusted.delete(key);
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -491,7 +714,8 @@ function hitsSnapshot() {
     out[key] = {
       lanHost: String(value.lanHost || ''),
       port: Number(value.entry.port) || 0,
-      title: String(value.entry.title || '')
+      title: String(value.entry.title || ''),
+      protocol: value.entry.protocol === 'https' ? 'https' : 'http'
     };
   });
   return out;
@@ -512,7 +736,12 @@ function hydrate(map) {
     if (!lanHost || !port) return;
     if (!isFnContainerHost(key)) return;
     if (hits.has(key)) return;
-    hits.set(key, { at: Date.now(), lanHost, ok: true, entry: { port, title: String(item.title || '') } });
+    hits.set(key, {
+      at: Date.now(),
+      lanHost,
+      ok: true,
+      entry: { port, title: String(item.title || ''), protocol: item.protocol === 'https' ? 'https' : 'http' }
+    });
     count += 1;
   });
   return count;
@@ -532,7 +761,8 @@ function tableSnapshot() {
       complete: Boolean(table.complete),
       entries: table.entries.slice(0, 200).map((item) => ({
         port: Number(item.port) || 0,
-        title: String(item.title || '').slice(0, 120)
+        title: String(item.title || '').slice(0, 120),
+        protocol: item.protocol === 'https' ? 'https' : 'http'
       }))
     };
     count += 1;
@@ -550,7 +780,11 @@ function hydrateTables(map) {
     if (!lanHost || !table || !Array.isArray(table.entries)) return;
     if (tables.has(lanHost)) return;
     const entries = table.entries
-      .map((item) => ({ port: Number(item && item.port) || 0, title: String((item && item.title) || '') }))
+      .map((item) => ({
+        port: Number(item && item.port) || 0,
+        title: String((item && item.title) || ''),
+        protocol: item && item.protocol === 'https' ? 'https' : 'http'
+      }))
       .filter((item) => item.port > 0 && item.title);
     if (!entries.length) return;
     tables.set(lanHost, { at: Date.now(), entries, complete: Boolean(table.complete) });
@@ -577,6 +811,7 @@ function forget(containerUrl) {
 function clear() {
   hits.clear();
   tables.clear();
+  trusted.clear();
 }
 
 module.exports = {
@@ -587,6 +822,8 @@ module.exports = {
   resolve,
   forget,
   clear,
+  trust,
+  isTrusted,
   hitsSnapshot,
   hydrate,
   tableSnapshot,

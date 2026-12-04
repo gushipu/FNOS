@@ -773,6 +773,8 @@ async function resolveContainer(server, containerUrl, options) {
   base.origin = hit.origin;
   base.port = hit.port;
   base.title = hit.title;
+  /* 容器端口可能只有 https：协议要跟着结果一起上去，前端才能直接按 url 加载 */
+  base.protocol = hit.protocol === 'https' ? 'https' : 'http';
   base.routeReason = 'lan-container';
   return base;
 }

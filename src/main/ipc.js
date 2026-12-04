@@ -453,6 +453,14 @@ function register() {
             return;
           }
           log.warn(`内网直连证书身份不符，已拒绝：${parsed.host}（${error}）`);
+        } else if (containers.isTrusted(parsed.hostname, parsed.port || 443)) {
+          /* 容器独立端口：容器反代挂的是它自己的自签证书，里面没有 NAS 的设备标识，
+             用不了上面那套身份校验。这里只放行「刚被本模块扫出来并校验过内容」的端口——
+             能走到这一步说明这台 NAS 的主站身份已经在 lan.js 校验通过，否则根本不会有直连请求。 */
+          log.info(`容器端口自签证书放行：${parsed.host}`);
+          evt.preventDefault();
+          callback(true);
+          return;
         }
       } catch (err) {
         log.error('证书身份校验异常', err && err.message);

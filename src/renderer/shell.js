@@ -1388,7 +1388,7 @@ function bindIpc() {
 }
 
 /* 内网直连自动探测：FN ID 登录后不再要求用户手动扫描绑定。
-   本机网段只有一台飞牛时自动绑定（绑定仍带 TLS 指纹），成功后下次打开直接走内网。 */
+   本机网段只有一台飞牛时自动绑定（绑定记录设备标识，拿不到才用 TLS 指纹），成功后下次打开直接走内网。 */
 function autoBindLan() {
   const netApi = window.fnos && window.fnos.net;
   if (!netApi || !netApi.lanAuto) return;
@@ -1399,7 +1399,7 @@ function autoBindLan() {
   /* 已绑定也问一次：旧地址不通（换网 / 换 IP）时主进程会按指纹改绑，对不上就不动 */
   netApi.lanAuto({}).then((res) => {
     if (!res || !res.ok || !res.auto) return;
-    state.server = { ...state.server, lanUrl: res.lanUrl, lanFingerprint: res.lanFingerprint };
+    state.server = { ...state.server, lanUrl: res.lanUrl, lanFingerprint: res.lanFingerprint, lanDeviceId: res.lanDeviceId || '' };
     toast(res.rebind
       ? `内网地址已自动更新为 ${res.lanUrl}`
       : `已自动识别内网地址 ${res.lanUrl}，下次打开将直接走内网`, { duration: 6000 });

@@ -205,17 +205,21 @@ async function loadServers() {
     main.appendChild(url);
     card.appendChild(main);
 
-    /* FN ID 设备：显示内网直连状态。扫描结果只作候选，绑定时记录该地址的设备身份（TLS 证书指纹），
-       之后每次直连都按指纹复核；一旦对不上就解绑回退 FN 通道，绝不静默连到局域网里的其他设备。 */
+    /* FN ID 设备：显示内网直连状态。扫描结果只作候选，绑定时记录该地址的设备身份——
+       优先记证书里的设备唯一标识（证书续期不变），拿不到才退回 TLS 证书指纹。
+       之后每次直连都按这个锚点复核；一旦对不上就解绑回退 FN 通道，绝不静默连到局域网里的其他设备。 */
     if (isFnUrl(server.url)) {
       const lanRow = document.createElement('div');
       lanRow.className = 'server-lan';
 
       const lanText = document.createElement('div');
       lanText.className = 'server-lan-text';
+      const deviceIdShort = (server.lanDeviceId || '').slice(0, 8);
       const fingerprintShort = (server.lanFingerprint || '').slice(0, 12);
+      const anchorShort = deviceIdShort || fingerprintShort;
+      const anchorLabel = deviceIdShort ? '设备标识' : '证书指纹';
       lanText.textContent = server.lanUrl
-        ? `内网直连：${server.lanUrl}${fingerprintShort ? `（设备身份 ${fingerprintShort}…）` : '（明文，无身份记录）'}｜保存地址仍是 FN ID｜容器应用同样直连内网端口，容器内页面统一走内网地址`
+        ? `内网直连：${server.lanUrl}${anchorShort ? `（${anchorLabel} ${anchorShort}…）` : '（明文，无身份记录）'}｜保存地址仍是 FN ID｜容器应用同样直连内网端口，容器内页面统一走内网地址`
         : '内网直连：尚未绑定。应用启动时会自动探测本机网段并绑定（本网段内只有一台飞牛时才自动绑定，扫到多台需在此手动选择），绑定后容器内页面统一走内网地址';
 
       const statusRow = document.createElement('div');
@@ -226,8 +230,9 @@ async function loadServers() {
 
       const routeText = (reason, lanVia) => {
         if (lanVia) {
-          return server.lanFingerprint
-            ? '当前线路：内网直连（设备身份已校验）'
+          if (deviceIdShort) return '当前线路：内网直连（设备标识已校验）';
+          return fingerprintShort
+            ? '当前线路：内网直连（证书指纹已校验）'
             : '当前线路：内网直连（明文，未校验设备身份）';
         }
         if (reason === 'lan-disabled') return '当前线路：FN ID（已关闭内网直连）';
@@ -292,7 +297,7 @@ async function loadServers() {
       lanRow.appendChild(statusRow);
       lanRow.appendChild(scanBtn);
       if (server.lanUrl) {
-        const plaintext = /^http:\/\//i.test(String(server.lanUrl)) || !server.lanFingerprint;
+        const plaintext = /^http:\/\//i.test(String(server.lanUrl)) || !(server.lanDeviceId || server.lanFingerprint);
         if (plaintext) {
           /* 明文地址没有证书，复核必然失败；直接说明原因，避免用户点出「绑定被清除」 */
           const plainTip = document.createElement('div');
@@ -300,6 +305,13 @@ async function loadServers() {
           plainTip.textContent = '当前为明文内网地址，没有证书可用于身份复核；需要校验设备身份请绑定 https:// 地址';
           lanRow.appendChild(plainTip);
         } else {
+          if (!deviceIdShort && server.lanFingerprint) {
+            /* 3.4.3 及更早的绑定只有证书指纹：验证仍有效，但证书续期后会判「身份变化」，提示升级锚点 */
+            const upgradeTip = document.createElement('div');
+            upgradeTip.className = 'server-lan-tip';
+            upgradeTip.textContent = '当前按证书指纹校验；重新绑定一次即可升级为设备标识校验，之后 NAS 证书续期不用再重绑';
+            lanRow.appendChild(upgradeTip);
+          }
           lanRow.appendChild(makeButton('复核身份', '', async () => {
             const res = await api.net.lanVerify({ serverId: server.id });
             if (res && res.ok && res.plaintext) {
@@ -307,8 +319,9 @@ async function loadServers() {
               return;
             }
             const ok = !!(res && res.ok && res.match);
+            const via = (res && res.matchedBy) === 'device' ? '设备标识' : '证书指纹';
             if (typeof toast === 'function') {
-              toast(ok ? '设备身份核验通过' : '设备身份与绑定记录不符，已清除绑定并回退 FN 通道');
+              toast(ok ? `${via}核验通过` : '设备身份与绑定记录不符，已清除绑定并回退 FN 通道');
             }
             if (!ok) await api.net.lanBind({ serverId: server.id, lanUrl: '' });
             loadServers();

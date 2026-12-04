@@ -114,7 +114,8 @@ async function probeLan(server, options) {
           label: item.label,
           protocol: item.protocol,
           encrypted: item.protocol === 'https',
-          fingerprint: item.fingerprint || ''
+          fingerprint: item.fingerprint || '',
+          deviceId: item.deviceId || ''
         }))
       });
     }
@@ -138,21 +139,31 @@ async function bindLan(server, lanUrl) {
     }
     return { ok: false, error: '该地址当前不可达，请确认设备在线并处于同一局域网' };
   }
-  if (identity.encrypted && !identity.fingerprint) {
-    /* 加密绑定必须带指纹，否则运行时永远判定「绑定未确认」，绑了也用不上 */
+  /* 身份锚点优先取证书里的设备唯一标识：证书续期只变指纹、不变标识，
+     用标识绑定就不会因为对方换了张证书而判定「换了台机器」。指纹留作兜底。 */
+  const certIdentity = identity.encrypted ? await lan.tlsIdentity(normalized) : { fingerprint: '', deviceId: '', sign: '' };
+  const fingerprint = (certIdentity && certIdentity.fingerprint) || identity.fingerprint || '';
+  const deviceId = (certIdentity && certIdentity.deviceId) || '';
+  if (identity.encrypted && !fingerprint && !deviceId) {
+    /* 加密绑定必须带锚点，否则运行时永远判定「绑定未确认」，绑了也用不上 */
     return { ok: false, error: '无法读取该地址的 TLS 证书，不能完成身份绑定：请确认端口是 NAS 的 HTTPS 入口，或改用 FN ID' };
   }
   const updated = store.updateServer(server.id, {
     lanUrl: normalized,
-    lanFingerprint: identity.fingerprint || ''
+    lanFingerprint: fingerprint,
+    lanDeviceId: deviceId,
+    lanCertSign: (certIdentity && certIdentity.sign) || ''
   });
   if (!updated || updated.ok === false) return { ok: false, error: (updated && updated.error) || '记录内网地址失败' };
-  log.info(`已绑定内网直连「${server.name || server.url}」-> ${normalized}（${identity.encrypted ? 'TLS 已校验' : '明文'}）`);
+  const anchor = deviceId ? '设备标识已校验' : (fingerprint ? 'TLS 指纹已校验' : '明文');
+  log.info(`已绑定内网直连「${server.name || server.url}」-> ${normalized}（${anchor}）`);
   return {
     ok: true,
     server: unpackServer(updated),
     lanUrl: normalized,
-    lanFingerprint: identity.fingerprint || '',
+    lanFingerprint: fingerprint,
+    lanDeviceId: deviceId,
+    lanAnchor: deviceId ? 'device' : (fingerprint ? 'fingerprint' : 'plaintext'),
     encrypted: !!identity.encrypted
   };
 }
@@ -248,15 +259,29 @@ function fingerprintFromPem(pem) {
   }
 }
 
-/* 找到「该主机:端口」在设备记录里被确认绑定的指纹；没有绑定就返回空串 */
-function lanTrustedFingerprint(hostname, port) {
+/** 从 PEM 证书取出 DER 原始字节（用于解析厂商设备身份扩展） */
+function derFromPem(pem) {
+  const body = String(pem || '')
+    .replace(/-----BEGIN CERTIFICATE-----/g, '')
+    .replace(/-----END CERTIFICATE-----/g, '')
+    .replace(/\s+/g, '');
+  if (!body) return null;
+  try {
+    return Buffer.from(body, 'base64');
+  } catch (err) {
+    return null;
+  }
+}
+
+/* 找到「该主机:端口」在设备记录里被确认绑定的身份锚点（设备标识优先，指纹兜底）；没有绑定返回 null */
+function lanTrustAnchor(hostname, port) {
   const host = String(hostname || '').toLowerCase();
   const targetPort = Number(port) || 443;
   const servers = store.listServers();
   for (let index = 0; index < servers.length; index += 1) {
     const item = servers[index];
     const lanUrl = lan.normalizeLan(item.lanUrl);
-    if (!lanUrl || !item.lanFingerprint) continue;
+    if (!lanUrl || (!item.lanFingerprint && !item.lanDeviceId)) continue;
     let parsed;
     try {
       parsed = new URL(lanUrl);
@@ -266,9 +291,12 @@ function lanTrustedFingerprint(hostname, port) {
     if (parsed.protocol !== 'https:') continue;
     if (String(parsed.hostname || '').toLowerCase() !== host) continue;
     if ((Number(parsed.port) || 443) !== targetPort) continue;
-    return String(item.lanFingerprint).toLowerCase();
+    return {
+      fingerprint: String(item.lanFingerprint || '').toLowerCase(),
+      deviceId: String(item.lanDeviceId || '').toLowerCase()
+    };
   }
-  return '';
+  return null;
 }
 
 function originOf(url) {
@@ -325,6 +353,8 @@ async function applyAutoBind(server, probe, rebind) {
     rebind: !!rebind,
     lanUrl,
     lanFingerprint: (updated && updated.lanFingerprint) || probe.fingerprint || '',
+    lanDeviceId: (updated && updated.lanDeviceId) || probe.deviceId || '',
+    lanAnchor: (updated && updated.lanDeviceId) ? 'device' : 'fingerprint',
     candidates: probe.candidates
   };
 }
@@ -340,8 +370,15 @@ async function autoBindRun(input) {
     if (alive) return { ok: true, bound: true, skipped: true, lanUrl: bound };
     const probe = await lan.autoBind(server, { force: true });
     if (!probe.ok) return { ok: false, reason: probe.reason, candidates: probe.candidates, list: probe.list };
-    const expected = String(server.lanFingerprint || '').toLowerCase();
-    if (!expected || String(probe.fingerprint || '').toLowerCase() !== expected) {
+    /* 新地址必须还是「同一台设备」：有设备标识就按标识比，只有旧指纹的绑定才退回比指纹 */
+    const expectedDevice = String(server.lanDeviceId || '').toLowerCase();
+    const expectedFingerprint = String(server.lanFingerprint || '').toLowerCase();
+    const probeDevice = String(probe.deviceId || '').toLowerCase();
+    const probeFingerprint = String(probe.fingerprint || '').toLowerCase();
+    const sameDevice = expectedDevice
+      ? Boolean(probeDevice) && probeDevice === expectedDevice
+      : Boolean(expectedFingerprint) && probeFingerprint === expectedFingerprint;
+    if (!sameDevice) {
       return { ok: false, reason: 'identity-mismatch', candidates: probe.candidates };
     }
     return applyAutoBind(server, probe, true);
@@ -382,11 +419,22 @@ function register() {
     contents.on('certificate-error', (evt, url, error, certificate, callback) => {
       try {
         const parsed = new URL(url);
-        const expected = lanTrustedFingerprint(parsed.hostname, parsed.port || 443);
-        if (expected) {
-          const actual = fingerprintFromPem(certificate && certificate.data);
-          if (actual && actual === expected) {
-            log.info(`内网直连证书身份校验通过：${parsed.host}`);
+        const anchor = lanTrustAnchor(parsed.hostname, parsed.port || 443);
+        if (anchor) {
+          /* 设备标识优先：认可的是「这台 NAS」，不是「这张证书」。
+             证书续期换了指纹但设备标识没变时，内网直连不该被打回 FN 通道。 */
+          const pem = certificate && certificate.data;
+          const liveIdentity = lan.parseDeviceIdentity(derFromPem(pem));
+          const liveDevice = String((liveIdentity && liveIdentity.deviceId) || '').toLowerCase();
+          const actual = fingerprintFromPem(pem);
+          if (anchor.deviceId && liveDevice && liveDevice === anchor.deviceId) {
+            log.info(`内网直连证书设备标识校验通过：${parsed.host}`);
+            evt.preventDefault();
+            callback(true);
+            return;
+          }
+          if (!anchor.deviceId && anchor.fingerprint && actual && actual === anchor.fingerprint) {
+            log.info(`内网直连证书指纹校验通过：${parsed.host}`);
             evt.preventDefault();
             callback(true);
             return;
@@ -747,6 +795,9 @@ function register() {
       lanVerified: !!runtime.lanVerified,
       lanEncrypted: !!runtime.lanEncrypted,
       lanFingerprint: server.lanFingerprint || '',
+      lanDeviceId: server.lanDeviceId || '',
+      lanDeviceSeen: runtime.lanDeviceSeen || '',
+      lanMatchedBy: runtime.lanMatchedBy || '',
       lanProblem: runtime.lanProblem || '',
       routeReason: runtime.routeReason || ''
     };
@@ -796,6 +847,8 @@ function register() {
         server: updated,
         lanUrl: (updated && updated.lanUrl) || '',
         lanFingerprint: (updated && updated.lanFingerprint) || '',
+        lanDeviceId: (updated && updated.lanDeviceId) || '',
+        lanAnchor: bound.lanAnchor || '',
         encrypted: !!bound.encrypted,
         lanVia: !!(runtime && runtime.lanVia),
         runtimeUrl: (runtime && runtime.url) || (updated && updated.url) || ''
@@ -814,7 +867,8 @@ function register() {
       if (!server.lanUrl) return { ok: true, bound: false, match: false };
       lan.clearCache(server.id);
       const expected = String(server.lanFingerprint || '').toLowerCase();
-      if (!expected) {
+      const expectedDevice = String(server.lanDeviceId || '').toLowerCase();
+      if (!expected && !expectedDevice) {
         /* 明文绑定没有证书可校验：这不等于身份不符，绝不能因为「没法复核」就把用户的绑定清掉 */
         return {
           ok: true,
@@ -828,15 +882,22 @@ function register() {
         };
       }
       const identity = await lan.identify(server.lanUrl);
-      const match = !!(identity && identity.ok && identity.fingerprint && identity.fingerprint === expected);
+      const certIdentity = await lan.tlsIdentity(server.lanUrl);
+      const liveDevice = String((certIdentity && certIdentity.deviceId) || '').toLowerCase();
+      const liveFingerprint = String((certIdentity && certIdentity.fingerprint) || (identity && identity.fingerprint) || '').toLowerCase();
+      let matchedBy = '';
+      if (expectedDevice && liveDevice) matchedBy = liveDevice === expectedDevice ? 'device' : '';
+      else if (expected && liveFingerprint) matchedBy = liveFingerprint === expected ? 'fingerprint' : '';
       return {
         ok: true,
         bound: true,
-        match,
+        match: Boolean(matchedBy),
+        matchedBy,
         plaintext: false,
         lanUrl: server.lanUrl,
         protocol: (identity && identity.protocol) || '',
-        fingerprint: (identity && identity.fingerprint) || ''
+        fingerprint: liveFingerprint,
+        deviceId: liveDevice
       };
     } catch (err) {
       return { ok: false, error: err.message };

@@ -151,16 +151,72 @@ function reachable(url, timeout) {
  * @param {number} [timeout]
  * @returns {Promise<string>} 取不到返回空串
  */
-function tlsFingerprint(url, timeout) {
+/* 飞牛 NAS 自签证书带一个厂商扩展（OID 1.9.8.8.1.0.2.3），值是
+   {"payload":"<设备GUID>-<版本>","sign":"<厂商签名>","version":"x.y.z"}。
+   设备 GUID 是这台 NAS 的唯一标识：证书续期、重签、换端口都不变，
+   比证书指纹更适合当绑定锚点——指纹一换就得重新绑定，设备标识不会。 */
+const FN_IDENTITY_OID = Buffer.from([0x06, 0x07, 0x31, 0x08, 0x08, 0x01, 0x00, 0x02, 0x03]);
+const DEVICE_GUID_RE = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
+
+/**
+ * 从证书 DER 中解析飞牛设备身份（设备唯一 GUID + 厂商签名 + 版本）。
+ * @param {Buffer} der
+ * @returns {{deviceId:string,sign:string,version:string,payload:string}|null}
+ */
+function parseDeviceIdentity(der) {
+  if (!der || !Buffer.isBuffer(der) || !der.length) return null;
+  const at = der.indexOf(FN_IDENTITY_OID);
+  if (at < 0) return null;
+  let cursor = at + FN_IDENTITY_OID.length;
+  if (der[cursor] !== 0x04) return null;
+  cursor += 1;
+  let length = der[cursor];
+  cursor += 1;
+  if (length & 0x80) {
+    const bytes = length & 0x7f;
+    if (!bytes || bytes > 4) return null;
+    length = 0;
+    for (let index = 0; index < bytes; index += 1) {
+      length = (length << 8) | der[cursor];
+      cursor += 1;
+    }
+  }
+  if (!length || cursor + length > der.length) return null;
+  let body;
+  try {
+    body = JSON.parse(der.slice(cursor, cursor + length).toString('utf8'));
+  } catch (err) {
+    return null;
+  }
+  const payload = String((body && body.payload) || '');
+  const match = DEVICE_GUID_RE.exec(payload);
+  if (!match) return null;
+  return {
+    deviceId: match[1].toLowerCase(),
+    sign: String((body && body.sign) || '').toLowerCase(),
+    version: String((body && body.version) || '').trim(),
+    payload
+  };
+}
+
+/**
+ * 一次 TLS 握手取回对端身份：证书指纹 + 设备唯一标识。
+ * 设备标识用于判断「是不是同一台 NAS」，指纹留作旧绑定与容器端口的兜底。
+ * @param {string} url
+ * @param {number} [timeout]
+ * @returns {Promise<{fingerprint:string,deviceId:string,sign:string,version:string}>}
+ */
+function tlsIdentity(url, timeout) {
+  const empty = { fingerprint: '', deviceId: '', sign: '', version: '' };
   const value = String(url || '');
-  if (!value) return Promise.resolve('');
+  if (!value) return Promise.resolve(empty);
   let parsed;
   try {
     parsed = new URL(value);
   } catch (err) {
-    return Promise.resolve('');
+    return Promise.resolve(empty);
   }
-  if (parsed.protocol !== 'https:') return Promise.resolve('');
+  if (parsed.protocol !== 'https:') return Promise.resolve(empty);
   const host = parsed.hostname;
   const port = Number(parsed.port) || 443;
   return new Promise((resolve) => {
@@ -176,28 +232,39 @@ function tlsFingerprint(url, timeout) {
         host,
         port,
         servername: addr.isIpHost(host) ? undefined : host,
-        rejectUnauthorized: false,   /* 只取指纹，不做信任判断；信任判断在 verifyIdentity 里按已记录指纹比对 */
+        rejectUnauthorized: false,   /* 只取身份，不做信任判断；信任判断在 verifyIdentity 里按记录比对 */
         timeout: timeout || IDENTITY_TIMEOUT
       }, () => {
         try {
           const cert = socket.getPeerCertificate() || {};
-          const raw = String(cert.fingerprint256 || cert.fingerprint || '');
-          finish(raw.replace(/:/g, '').toLowerCase());
+          const fingerprint = String(cert.fingerprint256 || cert.fingerprint || '').replace(/:/g, '').toLowerCase();
+          const identity = parseDeviceIdentity(cert.raw) || {};
+          finish({
+            fingerprint,
+            deviceId: identity.deviceId || '',
+            sign: identity.sign || '',
+            version: identity.version || ''
+          });
         } catch (err) {
-          finish('');
+          finish(empty);
         }
         try { socket.end(); } catch (err) { /* 忽略 */ }
       });
     } catch (err) {
-      finish('');
+      finish(empty);
       return;
     }
     socket.on('timeout', () => {
       try { socket.destroy(); } catch (err) { /* 忽略 */ }
-      finish('');
+      finish(empty);
     });
-    socket.on('error', () => finish(''));
+    socket.on('error', () => finish(empty));
   });
+}
+
+/** 只要指纹时用这个（保留 3.4.0 起的调用面貌） */
+function tlsFingerprint(url, timeout) {
+  return tlsIdentity(url, timeout).then((item) => (item && item.fingerprint) || '');
 }
 
 /** 抓一次登录页特征，确认对端确实是飞牛 NAS。仅用于界面展示候选，不作为绑定依据。 */
@@ -404,21 +471,37 @@ async function verifyIdentity(server, lanUrl, expected) {
   const key = `${(server && server.id) || ''}|${lanUrl}`;
   const cached = probeCache.get(key);
   if (cached && cached.gen === gen && Date.now() - cached.at < CACHE_TTL) return cached;
-
   const protocol = protocolOf(lanUrl);
+  const expect = typeof expected === 'string'
+    ? { fingerprint: expected, deviceId: '' }
+    : (expected || {});
+  const wantFingerprint = String(expect.fingerprint || '').toLowerCase();
+  const wantDeviceId = String(expect.deviceId || '').toLowerCase();
   const alive = await reachable(lanUrl, PROBE_TIMEOUT);
   let fingerprint = '';
+  let deviceId = '';
+  let matchedBy = '';
   let identityOk = false;
   if (alive) {
     if (protocol === 'https') {
-      fingerprint = await tlsFingerprint(lanUrl);
-      identityOk = !!expected && fingerprint === expected;
+      const identity = await tlsIdentity(lanUrl);
+      fingerprint = (identity && identity.fingerprint) || '';
+      deviceId = (identity && identity.deviceId) || '';
+      /* 设备标识优先：证书续期只会让指纹变，设备标识不变，
+         不能因为换了张证书就把自己的 NAS 判成「别人的设备」 */
+      if (wantDeviceId && deviceId) {
+        identityOk = deviceId === wantDeviceId;
+        matchedBy = identityOk ? 'device' : '';
+      } else if (wantFingerprint) {
+        identityOk = fingerprint === wantFingerprint;
+        matchedBy = identityOk ? 'fingerprint' : '';
+      }
     } else {
       /* 明文直连没有证书可校验：只有用户确认过的绑定才允许，且不视为「已验证身份」 */
-      identityOk = !expected;
+      identityOk = !wantFingerprint && !wantDeviceId;
     }
   }
-  const result = { alive, identityOk, fingerprint, protocol, gen, at: Date.now() };
+  const result = { alive, identityOk, fingerprint, deviceId, matchedBy, protocol, gen, at: Date.now() };
   probeCache.set(key, result);
   return result;
 }
@@ -473,8 +556,11 @@ async function discover(options) {
   const list = [];
   for (let index = 0; index < found.length; index += 1) {
     const item = found[index];
-    const verified = await looksLikeFnas(item.url);
-    const fingerprint = item.scheme === 'https' ? await tlsFingerprint(item.url) : '';
+    const identity = item.scheme === 'https'
+      ? await tlsIdentity(item.url)
+      : { fingerprint: '', deviceId: '', sign: '', version: '' };
+    /* 带厂商签发设备标识的，一定是飞牛本机；没标识的再退回页面特征判断 */
+    const verified = Boolean(identity.deviceId) || await looksLikeFnas(item.url);
     list.push({
       url: item.url,
       host: item.host,
@@ -482,7 +568,10 @@ async function discover(options) {
       protocol: item.scheme,
       label: `${item.host}:${item.port}`,
       verified,
-      fingerprint
+      fingerprint: identity.fingerprint || '',
+      deviceId: identity.deviceId || '',
+      deviceSign: identity.sign || '',
+      deviceVersion: identity.version || ''
     });
   }
 
@@ -529,21 +618,32 @@ async function autoBind(server, options) {
     return out;
   }
   const list = await discover({ force: Boolean(opts.force) });
-  const fnas = list.filter((item) => item && item.verified && item.protocol === 'https' && item.fingerprint);
-  out.candidates = fnas.length;
-  out.list = fnas.map((item) => item.url);
-  if (!fnas.length) {
+  const fnas = list.filter((item) => item && item.verified && item.protocol === 'https' && (item.deviceId || item.fingerprint));
+  /* 同一台 NAS 可能开了不止一个 HTTPS 入口：按设备标识合并，避免把一台机器算成两台 */
+  const seenDevice = new Set();
+  const unique = [];
+  fnas.forEach((item) => {
+    const key = item.deviceId || item.fingerprint || item.url;
+    if (seenDevice.has(key)) return;
+    seenDevice.add(key);
+    unique.push(item);
+  });
+  out.candidates = unique.length;
+  out.list = unique.map((item) => item.url);
+  if (!unique.length) {
     out.reason = 'not-found';
     return out;
   }
-  if (fnas.length > 1) {
+  if (unique.length > 1) {
     out.reason = 'ambiguous';
     return out;
   }
   out.ok = true;
   out.reason = 'auto';
-  out.lanUrl = fnas[0].url;
-  out.fingerprint = fnas[0].fingerprint;
+  out.lanUrl = unique[0].url;
+  out.fingerprint = unique[0].fingerprint || '';
+  out.deviceId = unique[0].deviceId || '';
+  out.deviceSign = unique[0].deviceSign || '';
   return out;
 }
 
@@ -578,17 +678,26 @@ async function resolve(server, options) {
     return base;
   }
 
-  const expected = String(server.lanFingerprint || '').toLowerCase();
+  /* 绑定锚点：设备唯一标识优先（证书续期不影响），没有标识的旧绑定退回证书指纹 */
+  const expected = {
+    fingerprint: String(server.lanFingerprint || '').toLowerCase(),
+    deviceId: String(server.lanDeviceId || '').toLowerCase()
+  };
+  const hasAnchor = Boolean(expected.deviceId || expected.fingerprint);
   const result = await verifyIdentity(server, base.lanUrl, expected);
-  base.lanFingerprint = expected;
+  base.lanFingerprint = expected.fingerprint;
+  base.lanDeviceId = expected.deviceId;
+  /* 现场读到的设备标识只做展示/升级提示，不静默写回绑定：锚点是否升级必须由用户重新绑定决定 */
+  base.lanDeviceSeen = result.deviceId || '';
+  base.lanMatchedBy = result.matchedBy || '';
   if (!result.alive) {
     base.routeReason = 'lan-offline';
     return base;
   }
   if (!result.identityOk) {
     /* 身份不符 / 绑定未经确认：宁可走 FN 通道，也不静默连到别人的 NAS */
-    base.routeReason = expected ? 'lan-identity-mismatch' : 'lan-unconfirmed';
-    base.lanProblem = expected ? 'identity' : 'unconfirmed';
+    base.routeReason = hasAnchor ? 'lan-identity-mismatch' : 'lan-unconfirmed';
+    base.lanProblem = hasAnchor ? 'identity' : 'unconfirmed';
     return base;
   }
 
@@ -672,7 +781,10 @@ module.exports = {
   subnets,
   netGeneration,
   tlsFingerprint,
+  tlsIdentity,
+  parseDeviceIdentity,
   identify,
+  verifyIdentity,
   adaptProtocol,
   autoBind,
   discover,

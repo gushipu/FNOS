@@ -219,6 +219,8 @@ function updateServer(id, patch) {
       /* 设备地址被改写说明对象变了：旧的设备身份不再可信，解绑内网地址，等用户重新确认 */
       delete server.lanUrl;
       delete server.lanFingerprint;
+      delete server.lanDeviceId;
+      delete server.lanCertSign;
       delete server.lanBoundAt;
       delete server.lanBoundNet;
       lan.clearCache(server.id);
@@ -226,8 +228,9 @@ function updateServer(id, patch) {
     server.url = url;
   }
   /* 内网直连地址：只允许私网地址，空串表示解除绑定；保存的 url（FN ID）不受影响。
-     3.4.0 起绑定必须带身份：lanFingerprint 是绑定时采集的 TLS 证书指纹，
-     没有指纹的绑定视为「未验证」，运行时不会拿去直连，因此不会误连局域网里别的飞牛。 */
+     3.4.0 起绑定必须带身份；3.4.4 起身份锚点升级为 lanDeviceId：飞牛自签证书厂商扩展里的
+     设备唯一标识，证书续期/重签都不变。lanFingerprint 退为兜底（旧绑定与拿不到标识的环境）。
+     两个锚点都没有的绑定视为「未验证」，运行时不会拿去直连，因此不会误连局域网里别的飞牛。 */
   if (patch && patch.lanUrl !== undefined) {
     const lanUrl = patch.lanUrl ? lan.normalizeLan(patch.lanUrl) : '';
     if (patch.lanUrl && !lanUrl) return { ok: false, error: '内网地址无效：请填写局域网 IP，例如 192.168.1.20:5666' };
@@ -239,11 +242,15 @@ function updateServer(id, patch) {
       }
       server.lanUrl = lanUrl;
       server.lanFingerprint = String((patch && patch.lanFingerprint) || '').toLowerCase();
+      server.lanDeviceId = String((patch && patch.lanDeviceId) || '').toLowerCase();
+      server.lanCertSign = String((patch && patch.lanCertSign) || '').toLowerCase();
       server.lanBoundAt = Date.now();
       server.lanBoundNet = lan.netGeneration();
     } else {
       delete server.lanUrl;
       delete server.lanFingerprint;
+      delete server.lanDeviceId;
+      delete server.lanCertSign;
       delete server.lanBoundAt;
       delete server.lanBoundNet;
     }

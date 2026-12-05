@@ -25,6 +25,17 @@ const mpv = require('./mpv');
 
 app.setAppUserModelId('com.gushipu.fnos');
 
+/* 主进程兜底：未捕获异常与未处理的 Promise 拒绝必须留下日志并继续运行，
+   否则一处小疏漏会让整个应用静默退出，用户看不到任何原因。 */
+process.on('uncaughtException', (err) => {
+  try { logger.error('未捕获异常', (err && (err.stack || err.message)) || String(err)); } catch (e) { /* ignore */ }
+});
+process.on('unhandledRejection', (reason) => {
+  try {
+    logger.error('未处理的 Promise 拒绝', (reason && (reason.stack || reason.message)) || String(reason));
+  } catch (e) { /* ignore */ }
+});
+
 const singleInstance = app.requestSingleInstanceLock();
 let pendingLink = applink.parseArgv(process.argv);
 
@@ -171,10 +182,13 @@ if (!singleInstance) {
   app.on('before-quit', () => {
     windows.markQuitting();
     try { shortcuts.dispose(); } catch (err) { /* ignore */ }
+    /* 配置写盘是合并写入的，退出前必须同步落盘，否则最后一次改动会丢 */
+    try { store.flushPersist(); } catch (err) { /* ignore */ }
   });
 
   app.on('will-quit', () => {
     try { shortcuts.dispose(); } catch (err) { /* ignore */ }
+    try { store.flushPersist(); } catch (err) { /* ignore */ }
   });
 
   app.on('window-all-closed', () => {

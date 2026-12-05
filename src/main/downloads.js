@@ -45,6 +45,7 @@ function serialize(item) {
     filename: item.filename,
     url: item.url,
     savePath: item.savePath,
+    partPath: item.partPath || '',
     totalBytes: total,
     receivedBytes: received,
     percent: Math.round(percent * 10) / 10,
@@ -79,7 +80,9 @@ function broadcast(force) {
 function list() {
   const active = Array.from(items.values()).map(serialize);
   const activeIds = new Set(active.map((row) => row.id));
-  const history = store.readDownloads().filter((row) => !activeIds.has(row.id) && fs.existsSync(row.savePath || ''));
+  /* 中断的任务没有最终文件，也要留在列表里，否则用户既看不到也无法重试 */
+  const history = store.readDownloads().filter((row) => !activeIds.has(row.id)
+    && (row.state === 'interrupted' || fs.existsSync(row.savePath || '')));
   return active.concat(history).sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
 }
 
@@ -97,26 +100,38 @@ function attach(ses) {
     const filename = item.getFilename();
     const dir = downloadDir();
     let savePath;
+    let partPath = '';
+    let usePart = true;
     if (settings.askDownloadPath) {
-      const chosen = item.getSavePath();
-      savePath = chosen || path.join(dir, filename);
+      /* 询问保存位置：必须交给 Chromium 弹原生保存框。这里一旦 setSavePath，
+         弹框就被跳过，用户的选择永远不生效，所以只给默认路径提示。 */
+      usePart = false;
+      savePath = item.getSavePath() || path.join(dir, filename);
+      try {
+        item.setSaveDialogOptions({ defaultPath: savePath });
+      } catch (err) {
+        log.warn('设置保存框默认路径失败', err && err.message);
+      }
     } else {
       savePath = uniquePath(dir, filename);
+      partPath = uniquePath(dir, path.basename(savePath) + '.part');
     }
-    /* 统一先以 .part 占位：既避免与系统保存框争抢目标路径，也让未完成文件可续传 */
-    const partPath = savePath + '.part';
-    try {
-      fs.mkdirSync(path.dirname(partPath), { recursive: true });
-      fs.closeSync(fs.openSync(partPath, 'a'));
-      item.setSavePath(partPath);
-      /* 同步暂停：在 Chromium 弹原生保存框前接管，随即立刻恢复下载 */
-      item.pause();
-      setImmediate(() => {
-        try { item.resume(); } catch (err) { /* ignore */ }
-      });
-    } catch (err) {
-      log.warn('下载占位失败，回退默认保存', err && err.message);
-      try { item.setSavePath(savePath); } catch (e2) { /* ignore */ }
+    /* 以 .part 占位：让未完成文件可续传；同名 .part 一律另取唯一名，绝不追加复用 */
+    if (usePart) {
+      try {
+        fs.mkdirSync(path.dirname(partPath), { recursive: true });
+        fs.closeSync(fs.openSync(partPath, 'wx'));
+        item.setSavePath(partPath);
+        /* 同步暂停：在 Chromium 弹原生保存框前接管，随即立刻恢复下载 */
+        item.pause();
+        setImmediate(() => {
+          try { item.resume(); } catch (err) { /* ignore */ }
+        });
+      } catch (err) {
+        log.warn('下载占位失败，回退默认保存', err && err.message);
+        partPath = '';
+        try { item.setSavePath(savePath); } catch (e2) { /* ignore */ }
+      }
     }
     /* 同一地址在极短时间内被双触发（网页自身 + 窗口拦截）时只保留首个任务 */
     const dedupeKey = [item.getURL(), filename, item.getTotalBytes()].join('|');
@@ -184,10 +199,17 @@ function attach(ses) {
       record.speed = 0;
       record.updatedAt = Date.now();
       record.item = null;
+      /* 原生保存框的选择结果只有 done 时才拿得到；非 .part 流程直接采用用户所选路径 */
+      if (!record.partPath) {
+        try {
+          const finalPath = item.getSavePath();
+          if (finalPath) record.savePath = finalPath;
+        } catch (err) { /* ignore */ }
+      }
       if (record.state === 'completed') {
         /* 完成时把 .part 落成正式文件名；目标重名则另取唯一名，绝不覆盖已有文件 */
         try {
-          if (fs.existsSync(record.partPath)) {
+          if (record.partPath && fs.existsSync(record.partPath)) {
             let target = record.savePath;
             if (fs.existsSync(target)) target = uniquePath(path.dirname(target), path.basename(target));
             fs.renameSync(record.partPath, target);
@@ -273,10 +295,37 @@ async function openFile(id) {
 
 function showInFolder(id) {
   const row = list().find((item) => item.id === id);
-  if (!row || !row.savePath) return { ok: false, error: '任务不存在' };
-  if (!fs.existsSync(row.savePath)) return { ok: false, error: '文件不存在或已被移动' };
-  shell.showItemInFolder(row.savePath);
-  return { ok: true };
+  if (!row) return { ok: false, error: '任务不存在' };
+  const target = row.savePath || row.partPath || '';
+  if (target && fs.existsSync(target)) {
+    shell.showItemInFolder(target);
+    return { ok: true };
+  }
+  /* 中断任务的成品文件本身不存在，退回到目录层面，别让用户以为条目坏了 */
+  const dir = target ? path.dirname(target) : '';
+  if (dir && fs.existsSync(dir)) {
+    const err = shell.openPath(dir);
+    return err ? { ok: false, error: err } : { ok: true };
+  }
+  return { ok: false, error: '文件不存在或已被移动' };
+}
+
+/* 中断 / 取消的任务按原地址重新入队，省得用户回网页重新点一次 */
+function retry(id) {
+  const key = String(id || '');
+  const row = store.readDownloads().find((item) => item && item.id === key);
+  if (!row || !/^https?:\/\//i.test(row.url || '')) return { ok: false, error: '该任务没有可重试的下载地址' };
+  for (const record of items.values()) {
+    if (record && record.url === row.url) return { ok: false, error: '该地址正在下载中' };
+  }
+  try {
+    let ses = null;
+    if (row.partition) { try { ses = session.fromPartition(row.partition); } catch (err) { ses = null; } }
+    (ses || session.defaultSession).downloadURL(row.url);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: (err && err.message) || '重新下载失败' };
+  }
 }
 
 function remove(id) {
@@ -314,5 +363,5 @@ function stats() {
 
 module.exports = {
   downloadDir, uniquePath, attach, attachAll, list, control, pauseAll,
-  openFile, showInFolder, remove, clearCompleted, stats, broadcast
+  openFile, showInFolder, retry, remove, clearCompleted, stats, broadcast
 };

@@ -12,6 +12,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
+const logger = require('./logger');
+const log = logger.create('mpv-player');
 const { EventEmitter } = require('events');
 const net = require('net');
 
@@ -471,7 +473,9 @@ function ensureCornerHelper() {
     try { if (proc.stdin.unref) proc.stdin.unref(); } catch (_) {}
     try { if (proc.stdout.unref) proc.stdout.unref(); } catch (_) {}
     return proc;
-  } catch (_) {
+  } catch (err) {
+    /* 圆角助手起不来只影响观感，但不能静默：留一条日志便于排查 */
+    log.warn('圆角助手启动失败', err && err.message);
     _corner.proc = null;
     _corner.ready = false;
     return null;

@@ -26,6 +26,32 @@ const logger = require('./logger');
 
 const log = logger.create('ipc');
 
+/* settings:patch 只接受已知设置项：渲染层若传入任意键，会顺着深合并写进配置文件，
+   既可能污染其它模块的状态，也能绕过密码/路径这类专用流程。 */
+const SETTINGS_PATCH_KEYS = new Set([
+  'theme', 'restoreTabs', 'closeAction', 'downloadDir', 'askDownloadPath', 'downloadNotify',
+  'openLinkInTab', 'externalBrowserForLinks', 'skinId', 'titlebarMode', 'titlebarHeight',
+  'roundedCorners', 'blurTitlebar', 'accent', 'gpuCompatible',
+  'autoStart', 'keepLogin', 'lanPrefer',
+  'mpvEnabled', 'alwaysUseMpv', 'mpvPath', 'mpvEmbed', 'mpvExtraArgs', 'mpvHwDecode',
+  'mpvCache', 'mpvHelper', 'sniffMedia', 'sniffFallback',
+  'liveEnabled', 'livePlaylist', 'liveLastChannel', 'liveEpgUrl', 'liveLine',
+  'maxConcurrentDownloads', 'lockEnabled', 'lockOnStart', 'lockIdleMinutes',
+  'bossKeyEnabled', 'bossKey', 'shortcuts', 'appShortcuts', 'autoCheckUpdate', 'lastUpdateCheck'
+]);
+/* 启动密码只走 lock 的专用流程（散列+校验），不允许随设置项直接写入 */
+const SETTINGS_PATCH_BLOCKED = new Set(['lockPassword', '__proto__', 'constructor', 'prototype']);
+
+function pickSettingsPatch(patch) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return {};
+  const out = {};
+  for (const key of Object.keys(patch)) {
+    if (!SETTINGS_PATCH_KEYS.has(key) || SETTINGS_PATCH_BLOCKED.has(key)) continue;
+    out[key] = patch[key];
+  }
+  return out;
+}
+
 function senderWindow(event) {
   try {
     return BrowserWindow.fromWebContents(event.sender);
@@ -1055,11 +1081,12 @@ function register() {
   };
 
   ipcMain.handle('settings:patch', (event, patch) => {
-    const next = store.patchSettings(patch || {});
-    if (patch && patch.theme) nativeTheme.themeSource = patch.theme;
+    const safe = pickSettingsPatch(patch);
+    const next = store.patchSettings(safe);
+    if (safe.theme) nativeTheme.themeSource = safe.theme;
     broadcast('settings:changed', next);
     /* 内网直连开关变化：丢掉旧的探测结果，让当前设备按新策略重新选路 */
-    if (patch && patch.lanPrefer !== undefined) {
+    if (safe.lanPrefer !== undefined) {
       lan.clearCache();
       const active = store.activeServer();
       if (active && active.id) {
@@ -1068,11 +1095,11 @@ function register() {
         }).catch(() => {});
       }
     }
-    if (patch && (patch.alwaysUseMpv !== undefined || patch.mpvEnabled !== undefined
-      || patch.titlebarMode !== undefined || patch.titlebarHeight !== undefined
-      || patch.sniffFallback !== undefined)) pushGuestConfig();
-    if (patch && (patch.bossKey !== undefined || patch.bossKeyEnabled !== undefined
-      || patch.shortcuts !== undefined || patch.lockEnabled !== undefined)) {
+    if (safe.alwaysUseMpv !== undefined || safe.mpvEnabled !== undefined
+      || safe.titlebarMode !== undefined || safe.titlebarHeight !== undefined
+      || safe.sniffFallback !== undefined) pushGuestConfig();
+    if (safe.bossKey !== undefined || safe.bossKeyEnabled !== undefined
+      || safe.shortcuts !== undefined || safe.lockEnabled !== undefined) {
       shortcuts.apply();
       lock.restartIdleWatch();
       windows.refreshTray();
@@ -1370,6 +1397,7 @@ function register() {
   ipcMain.handle('downloads:open', (event, id) => downloads.openFile(id));
 
   ipcMain.handle('downloads:folder', (event, id) => downloads.showInFolder(id));
+  ipcMain.handle('downloads:retry', (event, id) => downloads.retry(id));
 
   ipcMain.handle('downloads:remove', (event, id) => downloads.remove(id));
 

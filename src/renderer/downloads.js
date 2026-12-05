@@ -130,6 +130,15 @@ function renderRows(rows) {
       }));
     }
 
+    /* 中断 / 取消的任务给出重新下载入口，否则条目只能被删掉 */
+    if (row.state === 'interrupted' || row.state === 'cancelled') {
+      actions.appendChild(createButton('重试', 'mini', async () => {
+        const result = await window.fnos.downloads.retry(row.id);
+        if (!result || !result.ok) toast((result && result.error) || '重新下载失败');
+        refresh();
+      }));
+    }
+
     actions.appendChild(createButton('定位', 'mini', async () => {
       const result = await window.fnos.downloads.folder(row.id);
       if (!result || !result.ok) toast((result && result.error) || '无法定位文件');

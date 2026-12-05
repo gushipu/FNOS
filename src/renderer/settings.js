@@ -3,6 +3,41 @@
 const api = window.fnos;
 if (/Mac/i.test(navigator.userAgent)) document.body.classList.add('mac');
 
+/* 设置页自己的轻提示：这个页面只加载 settings.js / settings-ext.js / settings-tools.js，
+   之前调用的 toast 从未定义，配合 typeof 守卫后所有提示都被静默吞掉。 */
+function toastLayer() {
+  let layer = document.getElementById('toast-layer');
+  if (!layer) {
+    layer = document.createElement('div');
+    layer.id = 'toast-layer';
+    layer.style.cssText = 'position:fixed;left:50%;bottom:36px;transform:translateX(-50%);'
+      + 'display:flex;flex-direction:column;gap:8px;align-items:center;z-index:9999;pointer-events:none;';
+    document.body.appendChild(layer);
+  }
+  return layer;
+}
+
+function toast(message, options = {}) {
+  const text = String(message == null ? '' : message);
+  if (!text) return;
+  const node = document.createElement('div');
+  node.className = `toast${options.type ? ` ${options.type}` : ''}`;
+  node.style.cssText = 'max-width:70vw;padding:8px 14px;border-radius:8px;font-size:13px;'
+    + 'background:rgba(20,24,32,.92);color:#fff;box-shadow:0 6px 20px rgba(0,0,0,.28);'
+    + 'opacity:1;transition:opacity .24s ease;white-space:pre-wrap;word-break:break-all;';
+  if (options.type === 'error') node.style.background = 'rgba(180,40,40,.95)';
+  if (options.type === 'success') node.style.background = 'rgba(32,120,72,.95)';
+  node.textContent = text;
+  toastLayer().appendChild(node);
+  const duration = options.duration || 3200;
+  setTimeout(() => {
+    node.style.opacity = '0';
+    setTimeout(() => node.remove(), 260);
+  }, duration);
+}
+
+window.toast = toast;
+
 let settings = {};
 
 const dom = {

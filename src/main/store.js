@@ -144,7 +144,7 @@ function init() {
   return state;
 }
 
-function persist() {
+function writeNow() {
   if (!configFile) return;
   const tmp = configFile + '.tmp';
   try {
@@ -154,6 +154,33 @@ function persist() {
   } catch (err) {
     log.error('保存配置失败', err && err.message);
   }
+}
+
+/* 合并短时间内的连续写入：会话标签、端口表、设置项常常成串变化，
+   逐次落盘会把整份 JSON 重复写很多遍，既慢又伤盘。 */
+let persistTimer = null;
+let persistDirty = false;
+
+function persist() {
+  persistDirty = true;
+  if (persistTimer) return;
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    if (!persistDirty) return;
+    persistDirty = false;
+    writeNow();
+  }, 120);
+}
+
+/* 退出前把未落盘的变更同步刷掉，避免节流窗口内的最后一次修改丢失 */
+function flushPersist() {
+  if (persistTimer) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  if (!persistDirty) return;
+  persistDirty = false;
+  writeNow();
 }
 
 function get() {
@@ -342,7 +369,8 @@ function saveSessionTabs(list) {
         /* 标签用过的标题也存下来：容器应用重启后靠这些旧标题才能再一次认领内网端口 */
         titles: Array.isArray(row.titles) ? row.titles.filter((item) => typeof item === 'string' && item).slice(0, 6) : [],
         kind: row.kind === 'app' ? 'app' : 'web',
-        serverId: String(row.serverId || state.activeServerId || '')
+        /* 存真实设备：回退到当前活动设备会让多设备的标签在重启后串到同一台机器上 */
+        serverId: String(row.serverId || '')
       }))
   };
   persist();
@@ -448,7 +476,7 @@ function saveContainerMap(map) {
 }
 
 module.exports = {
-  init, persist, get, getSettings, patchSettings,
+  init, persist, flushPersist, get, getSettings, patchSettings,
   normalizeUrl, parseTarget: addr.parseTarget, resolveServerInput: addr.resolveServerInput,
   listServers, findServer, partitionOf,
   addServer, updateServer, removeServer, setActiveServer, activeServer,

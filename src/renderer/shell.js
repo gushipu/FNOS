@@ -552,6 +552,8 @@ function createTab(options) {
     titles: Array.isArray(settings.titles) ? settings.titles.filter((item) => typeof item === 'string' && item).slice(0, 6) : [],
     favicon: '',
     loading: true,
+    /* 标签记住自己属于哪台设备，重启恢复时才不会全部串到当前活动设备 */
+    serverId: settings.serverId || (state.server && state.server.id) || '',
     zoom: 1,
     view: null,
     webContentsId: null
@@ -794,8 +796,13 @@ function closeTab(id) {
   try {
     if (tab.webContentsId) window.fnos.tabs.unregister(tab.webContentsId);
   } catch (err) { /* 忽略 */ }
+  const wasActive = state.activeId === id;
   if (tab.view) tab.view.remove();
   state.tabs.splice(index, 1);
+  /* 内嵌播放舞台独立于标签存在，标签关掉后播放器不会跟着销毁，必须显式收掉 */
+  if (wasActive && mpvStageLive) {
+    try { closeMpvStage(); } catch (err) { /* 忽略 */ }
+  }
   if (state.activeId === id) {
     const next = state.tabs[Math.min(index, state.tabs.length - 1)];
     if (next) activateTab(next.id);
@@ -814,7 +821,13 @@ function saveSession() {
   state.sessionTimer = setTimeout(() => {
     const list = state.tabs
       .filter((tab) => tab.kind !== 'desktop')
-      .map((tab) => ({ url: tab.url, title: tab.title, titles: tab.titles || [], kind: 'app' }));
+      .map((tab) => ({
+        url: tab.url,
+        title: tab.title,
+        titles: tab.titles || [],
+        kind: tab.kind === 'app' ? 'app' : 'web',
+        serverId: tab.serverId || ''
+      }));
     window.fnos.session.save(list);
   }, 700);
 }
@@ -1463,9 +1476,25 @@ async function boot() {
   createTab({ url: state.baseUrl, kind: 'desktop', title: '桌面', activate: true });
 
   if (state.settings.restoreTabs !== false && Array.isArray(config.sessionTabs)) {
+    const servers = Array.isArray(config.servers) ? config.servers : [];
     config.sessionTabs.forEach((item) => {
-      if (!item || !item.url || item.url === state.baseUrl) return;
-      createTab({ url: item.url, title: item.title || '', titles: Array.isArray(item.titles) ? item.titles : [], kind: 'app', activate: false });
+      if (!item || !item.url) return;
+      /* 标签按自己记录的设备重建，不能一律套用当前设备，否则多设备的标签会串到一起 */
+      const owner = item.serverId
+        ? servers.find((one) => one && String(one.id) === String(item.serverId))
+        : null;
+      const ownDesktop = item.url === state.baseUrl
+        && (!owner || String(owner.id) === String(state.server.id));
+      if (ownDesktop) return;
+      createTab({
+        url: item.url,
+        title: item.title || '',
+        titles: Array.isArray(item.titles) ? item.titles : [],
+        kind: item.kind === 'app' ? 'app' : 'web',
+        serverId: item.serverId || (state.server && state.server.id) || '',
+        partition: owner ? (owner.partition || `persist:fnos-${owner.id}`) : undefined,
+        activate: false
+      });
     });
   }
 

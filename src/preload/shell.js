@@ -138,6 +138,7 @@ contextBridge.exposeInMainWorld('fnos', {
     pauseAll: () => invoke('downloads:pause-all'),
     open: (id) => invoke('downloads:open', id),
     folder: (id) => invoke('downloads:folder', id),
+    retry: (id) => invoke('downloads:retry', id),
     remove: (id) => invoke('downloads:remove', id),
     clear: () => invoke('downloads:clear'),
     chooseDir: () => invoke('downloads:choose-dir')

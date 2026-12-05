@@ -74,7 +74,7 @@ function enable(options) {
   if (typeof opts.enabled === 'boolean') patch.lockEnabled = opts.enabled;
   if (typeof opts.lockOnStart === 'boolean') patch.lockOnStart = opts.lockOnStart;
   if (Number.isFinite(Number(opts.idleMinutes))) patch.lockIdleMinutes = Math.max(0, Math.min(240, Number(opts.idleMinutes)));
-  if (patch.lockEnabled && !cfg.lockPassword && patch.lockEnabled) {
+  if (patch.lockEnabled && !cfg.lockPassword) {
     return { ok: false, error: '请先设置启动密码' };
   }
   store.patchSettings(patch);

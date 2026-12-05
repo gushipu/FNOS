@@ -19,7 +19,9 @@ const registry = new Map();
 const recentOpens = new Map();
 const learnedDesktop = new Set();
 
-let lastRestore = { key: '', at: 0 };
+/* 每个标签自己的「上一次拉回首页」记录：之前用单例，多标签并发时互相覆盖，
+   会把别的标签学成桌面流程，导致明明该跳转的地址被永久放行。 */
+const lastRestore = new Map();
 
 let mainWindow = null;
 
@@ -125,6 +127,7 @@ function registerTab(win, payload) {
 
 function unregisterTab(webContentsId) {
   registry.delete(webContentsId);
+  lastRestore.delete(webContentsId);
 }
 
 function tabInfo(webContentsId) {
@@ -138,11 +141,16 @@ function restoreDesktop(contents, info) {
   const now = Date.now();
 
   // 拉回首页后若又被导向同一地址，说明该地址本身属于桌面流程，登记后不再拦截
-  if (key && key === lastRestore.key && now - lastRestore.at < 5000) {
+  const id = contents.id;
+  const prev = lastRestore.get(id);
+  if (key && prev && key === prev.key && now - prev.at < 5000) {
     learnedDesktop.add(key);
     return;
   }
-  lastRestore = { key, at: now };
+  lastRestore.set(id, { key, at: now });
+  if (lastRestore.size > 200) {
+    for (const [k, v] of lastRestore) { if (now - v.at > 60000) lastRestore.delete(k); }
+  }
 
   setTimeout(() => {
     if (contents.isDestroyed()) return;

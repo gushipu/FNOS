@@ -587,7 +587,12 @@ function register() {
   const BLOCKED_OPEN_EXT = new Set([
     '.exe', '.msi', '.msix', '.appx', '.appxbundle', '.bat', '.cmd', '.btm', '.com',
     '.scr', '.pif', '.ps1', '.psm1', '.vbs', '.vbe', '.js', '.jse', '.wsf', '.wsh',
-    '.hta', '.reg', '.lnk', '.url', '.jar', '.application', '.dll', '.cpl'
+    '.hta', '.reg', '.lnk', '.url', '.jar', '.application', '.dll', '.cpl',
+    /* 3.5.2：屏幕保护、安装应答脚本、编译帮助、微软控制台、SettingContent 等
+       都能被系统默认程序直接执行；带宏的 Office 文档打开即可能触发宏，一并拦掉 */
+    '.shs', '.scf', '.inf', '.chm', '.msc', '.settingcontent-ms',
+    '.py', '.pyw', '.sh', '.rb', '.pl',
+    '.docm', '.xlsm', '.pptm'
   ]);
   ipcMain.handle('app:open-path', (event, target) => {
     const raw = String(target || '');
@@ -595,8 +600,10 @@ function register() {
     if (raw.startsWith('\\\\') || /^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
       return { ok: false, error: '不支持打开该路径' };
     }
+    /* path.resolve 的返回值必然绝对，原来的 isAbsolute 校验恒真、等于没做；
+       改为在解析前就要求原始输入本身是绝对路径，相对串一律拒绝 */
+    if (!path.isAbsolute(raw)) return { ok: false, error: '不支持打开该路径' };
     const resolved = path.resolve(raw);
-    if (!path.isAbsolute(resolved)) return { ok: false, error: '不支持打开该路径' };
     if (BLOCKED_OPEN_EXT.has(path.extname(resolved).toLowerCase())) {
       return { ok: false, error: '出于安全考虑，不允许直接运行该类型文件' };
     }

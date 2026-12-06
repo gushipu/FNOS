@@ -417,8 +417,13 @@ async function downloadAsset(assetUrl, filename, expectedDigest) {
     if (custom) {
       try {
         fs.mkdirSync(custom, { recursive: true });
-        const insideApp = appDir
-          && path.resolve(custom).toLowerCase().startsWith(path.resolve(appDir).toLowerCase() + path.sep);
+        /* 3.5.2：原判断用 startsWith(appDir + sep)，用户把下载目录正好设成安装目录本身时
+           会被误判成“在安装目录之外”，安装包仍可能被旧版卸载一并删掉；改用相对路径判定 */
+        const insideApp = (() => {
+          if (!appDir) return false;
+          const rel = path.relative(path.resolve(appDir).toLowerCase(), path.resolve(custom).toLowerCase());
+          return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+        })();
         if (!insideApp) return custom;
       } catch (err) { /* 回退用户数据目录 */ }
     }
@@ -463,12 +468,25 @@ async function downloadAsset(assetUrl, filename, expectedDigest) {
     req.on('response', (response) => {
       if (response.statusCode !== 200) {
         clearTimeout(timer);
+        /* 3.5.2：非 200 时响应体不会被消费，必须显式销毁，
+           否则连接与 socket 一直挂在 Electron net 里，重定向失败场景最易触发泄漏 */
+        try { response.destroy(); } catch (e) { /* ignore */ }
         finish({ ok: false, error: '下载失败，HTTP ' + response.statusCode });
         return;
       }
       const total = Number(response.headers['content-length'] || 0) || 0;
       let received = 0;
       const stream = fs.createWriteStream(file);
+      /* 3.5.2 P2：写流自身的错误不会冒泡到 response，必须单独兜住。
+         磁盘写满、目录无权限、安装包被杀软锁定时，若不处理会抛出未捕获异常，
+         且 downloading 会永远停在 true，此后所有更新下载都被拒绝 */
+      stream.on('error', (err) => {
+        clearTimeout(timer);
+        try { response.destroy(); } catch (e) { /* ignore */ }
+        try { if (fs.existsSync(file)) fs.unlinkSync(file); } catch (e) { /* ignore */ }
+        log.error('安装包写入失败', { file, error: err && err.message });
+        finish({ ok: false, error: `安装包写入失败：${(err && err.message) || '未知错误'}` });
+      });
       response.on('data', (chunk) => {
         received += chunk.length;
         stream.write(chunk);

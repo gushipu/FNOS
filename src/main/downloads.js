@@ -138,6 +138,11 @@ function attach(ses) {
     const lastHit = recentKeys.get(dedupeKey) || 0;
     if (Date.now() - lastHit < 3000) {
       log.info('忽略重复下载', { file: filename });
+      /* 3.5.2：占位 .part 已经建出来了，被丢弃的这次任务必须一并回收，
+         否则每次重复触发都会在下载目录留下 0 字节残档，且再没有任何任务接管它 */
+      if (usePart && partPath) {
+        try { fs.unlinkSync(partPath); } catch (err) { /* ignore */ }
+      }
       try {
         item.pause();
         setImmediate(() => { try { item.cancel(); } catch (err) { /* ignore */ } });
@@ -176,7 +181,10 @@ function attach(ses) {
     item.on('updated', (e, state) => {
       record.receivedBytes = item.getReceivedBytes();
       record.totalBytes = item.getTotalBytes();
-      record.state = state === 'interrupted' ? 'interrupted' : (item.isPaused() ? 'paused' : 'progressing');
+      /* 3.5.2：取消之后 Electron 仍可能补发 updated，不能把已取消的任务回显成暂停或进行中 */
+      if (record.state !== 'cancelled') {
+        record.state = state === 'interrupted' ? 'interrupted' : (item.isPaused() ? 'paused' : 'progressing');
+      }
       const now = Date.now();
       const span = now - lastTick;
       if (span >= 500) {

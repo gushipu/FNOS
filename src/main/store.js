@@ -130,6 +130,17 @@ function init() {
     }
   } catch (err) {
     log.error('读取配置失败，使用默认配置', err && err.message);
+    /* 3.5.2 P2：坏配置必须留证。此前只回落默认值、原文件不动，
+       而紧接着的第一次落盘就会用默认值覆盖 config.json，
+       服务器列表、下载历史、会话标签会在用户毫无察觉的情况下永久丢失 */
+    try {
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const backup = configFile + '.bad-' + stamp;
+      fs.copyFileSync(configFile, backup);
+      log.error('损坏的配置文件已备份，可在核对后人工恢复', backup);
+    } catch (e2) {
+      log.error('损坏配置备份失败', e2 && e2.message);
+    }
   }
   if (!Array.isArray(state.servers)) state.servers = [];
   if (!state.settings || typeof state.settings !== 'object') state.settings = deepCopy(DEFAULTS.settings);

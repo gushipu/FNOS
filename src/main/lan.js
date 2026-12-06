@@ -359,6 +359,8 @@ function httpReachable(input) {
       }, (res) => {
         /* nginx 对「明文请求打到 ssl 端口」会回 400：这不是可用的明文入口 */
         const status = Number(res.statusCode) || 0;
+        /* 3xx 仍算可用（说明明文端口活着），但这里绝不跟随 Location，避免被导去任意目标；
+           响应体统一 resume 丢弃，不做累积，因此不受响应体大小影响 */
         const usable = (status >= 200 && status < 400) || status === 401 || status === 403;
         res.resume();
         finish(usable);

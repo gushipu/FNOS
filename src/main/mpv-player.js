@@ -1991,7 +1991,14 @@ class MpvPlayer extends EventEmitter {
   stop() {
     this._manualStop = true;   // 主动停止：禁止崩溃自愈
     this._stopWatchdog();
+    /* P2-8 所有周期/延时任务一并收尾：内核退出后只要漏掉一个，就会继续对着空进程空转，
+       反复开关播放会持续累积定时器与无效 IPC 请求 */
+    try { this._stopEpNavPoll(); } catch (_) {}
     if (this._cornerKeepTimer) { try { clearInterval(this._cornerKeepTimer); } catch (_) {} this._cornerKeepTimer = null; }
+    if (this._cornerTimer) { try { clearTimeout(this._cornerTimer); } catch (_) {} this._cornerTimer = null; }
+    if (this._cornerDeferTimer) { try { clearTimeout(this._cornerDeferTimer); } catch (_) {} this._cornerDeferTimer = null; }
+    if (this._startupTimer) { try { clearTimeout(this._startupTimer); } catch (_) {} this._startupTimer = null; }
+    if (this._revealFallback) { try { clearTimeout(this._revealFallback); } catch (_) {} this._revealFallback = null; }
     try { this._stopSubStyleWatch(); } catch (_) {}
     if (this.proc && !this._dead) {
       try { this.proc.kill(); } catch (_) {}

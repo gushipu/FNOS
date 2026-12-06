@@ -582,9 +582,30 @@ function register() {
     return shell.openExternal(url).then(() => ({ ok: true })).catch((err) => ({ ok: false, error: err.message }));
   });
 
+  /* P2-3 打开本地路径的闸门：只放行已存在的本地绝对路径，并拒绝可执行与脚本类文件，
+     避免渲染层一旦被注入就把任意路径交给系统默认程序去执行 */
+  const BLOCKED_OPEN_EXT = new Set([
+    '.exe', '.msi', '.msix', '.appx', '.appxbundle', '.bat', '.cmd', '.btm', '.com',
+    '.scr', '.pif', '.ps1', '.psm1', '.vbs', '.vbe', '.js', '.jse', '.wsf', '.wsh',
+    '.hta', '.reg', '.lnk', '.url', '.jar', '.application', '.dll', '.cpl'
+  ]);
   ipcMain.handle('app:open-path', (event, target) => {
-    if (!target) return { ok: false };
-    return shell.openPath(String(target)).then((msg) => ({ ok: !msg, error: msg })).catch((err) => ({ ok: false, error: err.message }));
+    const raw = String(target || '');
+    if (!raw) return { ok: false, error: '缺少目标路径' };
+    if (raw.startsWith('\\\\') || /^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
+      return { ok: false, error: '不支持打开该路径' };
+    }
+    const resolved = path.resolve(raw);
+    if (!path.isAbsolute(resolved)) return { ok: false, error: '不支持打开该路径' };
+    if (BLOCKED_OPEN_EXT.has(path.extname(resolved).toLowerCase())) {
+      return { ok: false, error: '出于安全考虑，不允许直接运行该类型文件' };
+    }
+    try {
+      if (!fs.existsSync(resolved)) return { ok: false, error: '文件不存在或已被移动' };
+    } catch (err) {
+      return { ok: false, error: (err && err.message) || '路径校验失败' };
+    }
+    return shell.openPath(resolved).then((msg) => ({ ok: !msg, error: msg })).catch((err) => ({ ok: false, error: err.message }));
   });
 
   ipcMain.handle('app:quit', () => {

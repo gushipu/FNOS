@@ -310,6 +310,19 @@ function showInFolder(id) {
   return { ok: false, error: '文件不存在或已被移动' };
 }
 
+/* 回收磁盘上的 .part 占位：只处理记录中登记过、且确实以 .part(带序号) 结尾的路径 */
+function cleanupPart(partPath) {
+  const target = String(partPath || '');
+  if (!target) return false;
+  if (!/\.part(\s*\(\d+\))?$/i.test(target)) return false;
+  try {
+    if (fs.existsSync(target)) { fs.unlinkSync(target); return true; }
+  } catch (err) {
+    log.warn('清理下载占位文件失败', err && err.message);
+  }
+  return false;
+}
+
 /* 中断 / 取消的任务按原地址重新入队，省得用户回网页重新点一次 */
 function retry(id) {
   const key = String(id || '');
@@ -321,6 +334,8 @@ function retry(id) {
   try {
     let ses = null;
     if (row.partition) { try { ses = session.fromPartition(row.partition); } catch (err) { ses = null; } }
+    /* 重试前先回收上一轮的 .part 占位，否则每重试一次就多堆积一个 xxx.part (n) */
+    cleanupPart(row.partPath);
     (ses || session.defaultSession).downloadURL(row.url);
     return { ok: true };
   } catch (err) {
@@ -331,12 +346,16 @@ function retry(id) {
 function remove(id) {
   const key = String(id || '');
   const record = items.get(key);
+  const history = store.readDownloads();
+  const row = history.find((item) => item && item.id === key);
   if (record && record.item) {
     try { record.item.cancel(); } catch (err) { /* ignore */ }
-    items.delete(key);
   }
-  const history = store.readDownloads().filter((row) => row.id !== key);
-  store.saveDownloads(history);
+  if (record) items.delete(key);
+  /* 删除未完成任务时，磁盘上的 .part 占位必须一并回收，否则残留文件再无人清理 */
+  if (record && record.state !== 'completed') cleanupPart(record.partPath);
+  if (row && row.state !== 'completed') cleanupPart(row.partPath);
+  store.saveDownloads(history.filter((item) => item.id !== key));
   broadcast(true);
   return { ok: true, rows: list() };
 }

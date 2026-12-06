@@ -2,6 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { app, net, shell } = require('electron');
 const { spawn } = require('node:child_process');
 
@@ -13,6 +14,24 @@ const API = `https://api.github.com/repos/${REPO}/releases/latest`;
 let downloading = false;
 // 安装流程一旦启动就不再重复触发：下载完成会自动调用一次，用户点“再次执行安装”不应再起第二个安装器
 let applying = false;
+/* P2-7 记住最近一次检查更新里各资产的官方摘要（GitHub 资产的 digest 字段），下载完成时据此校验 */
+const assetDigests = new Map();
+
+function normalizeDigest(value) {
+  const raw = String(value || '').trim().toLowerCase();
+  const matched = /^sha256:([a-f0-9]{64})$/.exec(raw);
+  return matched ? matched[1] : '';
+}
+
+function sha256File(file) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(file);
+    stream.on('error', reject);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('end', () => resolve(hash.digest('hex')));
+  });
+}
 
 function parseVersion(text) {
   return String(text || '')
@@ -51,9 +70,33 @@ function request(url) {
       reject(new Error('请求超时'));
     }, 15000);
     req.on('response', (response) => {
+      /* P2-9 响应体必须有上限：GitHub 接口正常只有几十 KB，超限直接掐断，避免被大响应拖垮内存 */
+      const MAX_BODY = 2 * 1024 * 1024;
+      const finalUrl = String(response.url || url || '');
+      if (!/^https:/i.test(finalUrl)) {
+        clearTimeout(timer);
+        try { req.abort(); } catch (err) { /* ignore */ }
+        reject(new Error('更新接口地址不合法'));
+        return;
+      }
       let body = '';
-      response.on('data', (chunk) => { body += chunk.toString('utf8'); });
+      let received = 0;
+      let settled = false;
+      response.on('data', (chunk) => {
+        if (settled) return;
+        received += chunk.length;
+        if (received > MAX_BODY) {
+          settled = true;
+          clearTimeout(timer);
+          try { req.abort(); } catch (err) { /* ignore */ }
+          reject(new Error('更新接口响应超出大小上限'));
+          return;
+        }
+        body += chunk.toString('utf8');
+      });
       response.on('end', () => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
         if (response.statusCode !== 200) {
           reject(new Error('GitHub 返回 ' + response.statusCode));
@@ -92,6 +135,12 @@ async function check(options) {
     const latest = String(data.tag_name || data.name || '').replace(/^v/i, '');
     const current = app.getVersion();
     const asset = pickAsset(data.assets);
+    /* P2-7 缓存官方摘要，供下载完成后做完整性校验；接口没给摘要时缓存为空，下载后会退化为仅记录哈希 */
+    assetDigests.clear();
+    if (asset && asset.browser_download_url) {
+      const digest = normalizeDigest(asset.digest);
+      if (digest) assetDigests.set(String(asset.browser_download_url), digest);
+    }
     const payload = {
       ok: true,
       latest,
@@ -99,7 +148,12 @@ async function check(options) {
       hasUpdate: latest ? compareVersion(latest, current) > 0 : false,
       url: data.html_url || ('https://github.com/' + REPO + '/releases'),
       notes: typeof data.body === 'string' ? data.body.slice(0, 4000) : '',
-      asset: asset ? { name: asset.name, url: asset.browser_download_url, size: asset.size } : null,
+      asset: asset ? {
+        name: asset.name,
+        url: asset.browser_download_url,
+        size: asset.size,
+        digest: normalizeDigest(asset.digest) || ''
+      } : null,
       checkedAt: Date.now()
     };
     store.patchSettings({ lastUpdateCheck: payload.checkedAt });
@@ -114,8 +168,11 @@ async function check(options) {
 }
 
 function openReleasePage(url) {
-  const target = url || ('https://github.com/' + REPO + '/releases');
-  return shell.openExternal(target);
+  const fallback = 'https://github.com/' + REPO + '/releases';
+  const target = String(url || fallback);
+  /* P2-6 外链必须过协议白名单：只认 GitHub 的 https 地址，其余一律回落到官方发布页 */
+  const allowed = /^https:\/\/([a-z0-9-]+\.)*github(usercontent)?\.com(\/|$)/i.test(target);
+  return shell.openExternal(allowed ? target : fallback);
 }
 
 function installTargetDir() {
@@ -348,10 +405,11 @@ function broadcast(channel, payload) {
   } catch (err) { /* ignore */ }
 }
 
-async function downloadAsset(assetUrl, filename) {
+async function downloadAsset(assetUrl, filename, expectedDigest) {
   if (downloading) return { ok: false, error: '已有安装包正在下载' };
   const target = String(assetUrl || '');
   if (!/^https:\/\//i.test(target)) return { ok: false, error: '下载地址无效' };
+  const expectDigest = normalizeDigest(expectedDigest) || assetDigests.get(target) || '';
   downloading = true;
   const dir = (() => {
     const custom = store.getSettings().downloadDir;
@@ -421,16 +479,35 @@ async function downloadAsset(assetUrl, filename) {
       });
       response.on('end', () => {
         clearTimeout(timer);
-        stream.end(() => {
+        stream.end(async () => {
           /* 长度对不上说明连接被中途掐断，这种残包运行起来只会静默失败，直接判下载失败 */
           if (total && received !== total) {
             try { fs.unlinkSync(file); } catch (err) { /* ignore */ }
             finish({ ok: false, error: `安装包下载不完整（${received}/${total} 字节），请重试` });
             return;
           }
-          log.info('安装包下载完成', file);
-          broadcast('update:progress', { received, total, percent: 100, done: true, file });
-          finish({ ok: true, file });
+          /* P2-7 有官方摘要就必须逐字节吻合；不一致说明包被替换或损坏，删掉重下 */
+          let actualDigest = '';
+          try {
+            actualDigest = await sha256File(file);
+          } catch (err) {
+            log.warn('安装包哈希计算失败', err && err.message);
+          }
+          if (expectDigest && actualDigest && actualDigest !== expectDigest) {
+            try { fs.unlinkSync(file); } catch (err) { /* ignore */ }
+            log.error('安装包摘要不匹配', { file, expectDigest, actualDigest });
+            finish({ ok: false, error: '安装包校验失败（摘要与官方发布不一致），已删除，请重试' });
+            return;
+          }
+          if (!expectDigest) {
+            log.warn('安装包缺少官方摘要，只能记录实际哈希', { file, sha256: actualDigest });
+          }
+          log.info('安装包下载完成', { file, verified: Boolean(expectDigest && actualDigest) });
+          broadcast('update:progress', {
+            received, total, percent: 100, done: true, file,
+            sha256: actualDigest, verified: Boolean(expectDigest && actualDigest)
+          });
+          finish({ ok: true, file, sha256: actualDigest, verified: Boolean(expectDigest && actualDigest) });
           // 下载完成后打开安装程序自身的界面；拉不起来时必须把原因回传界面，不能静默吞掉
           setTimeout(() => {
             const result = openInstaller(file);

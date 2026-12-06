@@ -172,11 +172,32 @@ function createMain() {
     mainWin = null;
   });
 
-  mainWin.webContents.on('will-attach-webview', (event, webPreferences) => {
+  mainWin.webContents.on('will-attach-webview', (event, webPreferences, params) => {
+    /* 挂载前必须校验：来源只允许 http(s)，preload 只允许内置 guest.js，否则直接拒绝挂载 */
+    const src = String((params && params.src) || '');
+    const rawPreload = String(webPreferences.preload || '');
+    const norm = (value) => path.resolve(value).replace(/\\/g, '/').toLowerCase();
+    /* 没带 preload 的 webview 允许挂载（只是拿不到 guest 能力）；带了就必须是内置 guest.js */
+    let preloadOk = true;
+    if (rawPreload) {
+      try {
+        const asPath = decodeURIComponent(rawPreload.replace(/^file:\/{1,3}/i, ''));
+        preloadOk = norm(asPath) === norm(path.join(PRELOAD_DIR, 'guest.js'));
+      } catch (err) {
+        preloadOk = false;
+      }
+    }
+    if (!preloadOk || (src && !/^https?:\/\//i.test(src))) {
+      event.preventDefault();
+      return;
+    }
     webPreferences.contextIsolation = true;
     webPreferences.nodeIntegration = false;
+    webPreferences.nodeIntegrationInSubFrames = false;
     webPreferences.sandbox = false;
     webPreferences.webSecurity = true;
+    webPreferences.allowRunningInsecureContent = false;
+    webPreferences.experimentalFeatures = false;
   });
 
   return mainWin;

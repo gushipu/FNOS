@@ -88,10 +88,40 @@ if (!singleInstance) {
     if (link && link.type === 'app') openAppLink(link);
   });
 
+  /* P2-4 权限收敛：网页权限默认拒绝，只放行不影响隐私的基础能力，并统一留痕 */
+  const PERMISSION_ALLOW = new Set([
+    'clipboard-read', 'clipboard-sanitized-write', 'fullscreen', 'pointerLock',
+    'media', 'speaker-selection', 'storage-access', 'top-level-storage-access', 'background-sync'
+  ]);
+  const guardedSessions = new WeakSet();
+  const trustedOrigin = (value) => {
+    const origin = String(value || '');
+    return !origin || /^(https?|file):/i.test(origin);
+  };
+  const guardSessionPermissions = (ses) => {
+    if (!ses || guardedSessions.has(ses)) return;
+    guardedSessions.add(ses);
+    try {
+      ses.setPermissionRequestHandler((contents, permission, callback) => {
+        const origin = (contents && contents.getURL && contents.getURL()) || '';
+        const allow = trustedOrigin(origin) && PERMISSION_ALLOW.has(permission);
+        if (!allow) logger.warn('拒绝网页权限申请', { permission, origin });
+        callback(allow);
+      });
+      ses.setPermissionCheckHandler((contents, permission, requestingOrigin) => {
+        const origin = (contents && contents.getURL && contents.getURL()) || requestingOrigin;
+        return trustedOrigin(origin) && PERMISSION_ALLOW.has(permission);
+      });
+    } catch (err) {
+      logger.warn('权限处理器挂载失败', err && err.message);
+    }
+  };
+
   app.on('web-contents-created', (event, contents) => {
     tabs.attachContents(contents);
     /* P1-7 所有承载页 session 统一挂载请求头收敛（与 media.js 的 onHeadersReceived 分工不同） */
     headers.attachContents(contents);
+    guardSessionPermissions(contents.session);
     if (contents.getType() !== 'webview') {
       contents.setWindowOpenHandler(({ url }) => {
         if (/^https?:\/\//i.test(url)) shell.openExternal(url).catch(() => {});
@@ -115,6 +145,7 @@ if (!singleInstance) {
 
     ipc.register();
     headers.attach(session.defaultSession);
+    guardSessionPermissions(session.defaultSession);
     // 内置 MPV：拉起本地助手服务（字幕选择/画中画），失败不阻塞启动
     Promise.resolve().then(() => mpv.startHelper()).catch(() => {});
     downloads.attachAll();

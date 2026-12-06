@@ -8,6 +8,8 @@ const log = require('./logger').create('live');
 const store = require('./store');
 
 const TIMEOUT = 15000;
+/* 播放列表正文上限：正常 m3u 只有几十 KB，超过 2MB 一定是异常响应 */
+const MAX_TEXT_BYTES = 2 * 1024 * 1024;
 
 function attr(line, key) {
   const re = new RegExp(key + '="([^"]*)"', 'i');
@@ -57,6 +59,32 @@ function parseM3U(text) {
   return out;
 }
 
+/* P2-9 有界文本读取：先看 Content-Length，再按流累计，超限立刻掐断，绝不把超大响应读进内存 */
+async function readTextLimited(res, controller, limit) {
+  const cap = Number(limit) || MAX_TEXT_BYTES;
+  const declared = Number(res.headers && res.headers.get ? res.headers.get('content-length') : 0) || 0;
+  if (declared > cap) {
+    try { controller.abort(); } catch (err) { /* ignore */ }
+    throw new Error('响应体超出大小上限');
+  }
+  if (!res.body || typeof res.body.getReader !== 'function') return await res.text();
+  const reader = res.body.getReader();
+  const chunks = [];
+  let received = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    received += value ? value.length : 0;
+    if (received > cap) {
+      try { controller.abort(); } catch (err) { /* ignore */ }
+      try { await reader.cancel(); } catch (err) { /* ignore */ }
+      throw new Error('响应体超出大小上限');
+    }
+    if (value) chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
 async function fetchText(url) {
   const target = String(url || '').trim();
   if (!/^https?:\/\//i.test(target)) throw new Error('播放列表地址无效');
@@ -69,7 +97,7 @@ async function fetchText(url) {
       cache: 'no-cache'
     });
     if (!res.ok) throw new Error('HTTP ' + res.status);
-    return await res.text();
+    return await readTextLimited(res, controller);
   } finally {
     clearTimeout(timer);
   }
@@ -96,7 +124,8 @@ async function probeFetch(url) {
       cache: 'no-cache'
     });
     if (!res.ok) return { ok: false, status: res.status };
-    const text = await res.text();
+    /* 探针只需要头部几行用于判断 #EXTM3U，读取上限压到 64KB */
+    const text = await readTextLimited(res, controller, 64 * 1024);
     return { ok: /#EXTM3U/i.test(text.slice(0, 4096)), status: res.status, text };
   } catch (err) {
     return { ok: false, error: (err && err.message) || '请求失败' };

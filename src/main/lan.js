@@ -616,7 +616,7 @@ function markProbe(serverId, alive) {
    由用户确认，避免把局域网里别人的 NAS 绑成自己的。 */
 async function autoBind(server, options) {
   const opts = options || {};
-  const out = { ok: false, reason: '', candidates: 0, lanUrl: '', fingerprint: '', list: [] };
+  const out = { ok: false, reason: '', candidates: 0, lanUrl: '', fingerprint: '', list: [], detail: [] };
   if (!server || !isFnServer(server)) {
     out.reason = 'not-fn';
     return out;
@@ -634,6 +634,16 @@ async function autoBind(server, options) {
   });
   out.candidates = unique.length;
   out.list = unique.map((item) => item.url);
+  /* 3.5.3：连候选的设备身份一起带出去。只给 url 时渲染层无法展示「这是哪台机器」，
+     用户确认时看不到设备标识就只能盲选。 */
+  out.detail = unique.map((item) => ({
+    url: item.url,
+    label: item.label || '',
+    protocol: item.protocol || '',
+    encrypted: item.protocol === 'https',
+    deviceId: item.deviceId || '',
+    fingerprint: item.fingerprint || ''
+  }));
   if (!unique.length) {
     out.reason = 'not-found';
     return out;

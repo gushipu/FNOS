@@ -1428,8 +1428,42 @@ function bindIpc() {
   window.fnos.on('tab:crashed', () => toast('页面异常退出，请刷新重试', { type: 'error' }));
 }
 
-/* 内网直连自动探测：FN ID 登录后不再要求用户手动扫描绑定。
-   本机网段只有一台飞牛时自动绑定（绑定记录设备标识，拿不到才用 TLS 指纹），成功后下次打开直接走内网。 */
+/* 内网直连探测（3.5.3）：
+   未绑定内网地址时，主进程只回传候选，不写绑定记录。这里把候选设备摆给用户看
+   （地址 + 设备标识），用户点「直连」才真正绑定——本网段扫到的唯一一台飞牛，
+   完全可能是隔壁的 NAS，不能替用户认领。 */
+let lanConfirmPending = '';
+
+function lanDeviceLabel(item) {
+  const device = String((item && item.deviceId) || '').slice(0, 8);
+  const fingerprint = String((item && item.fingerprint) || '').slice(0, 12);
+  if (device) return `设备标识 ${device}…`;
+  if (fingerprint) return `证书指纹 ${fingerprint}…`;
+  return '无身份记录';
+}
+
+function confirmLanBind(url) {
+  const netApi = window.fnos && window.fnos.net;
+  if (!netApi || !netApi.lanBind) return;
+  const server = state.server || {};
+  if (!server.id || !url) return;
+  netApi.lanBind({ serverId: server.id, lanUrl: url }).then((res) => {
+    if (!res || !res.ok) {
+      toast(`直连该地址失败：${(res && (res.error || res.reason)) || '未知原因'}`, { type: 'error', duration: 6000 });
+      return;
+    }
+    state.server = {
+      ...state.server,
+      lanUrl: res.lanUrl || url,
+      lanFingerprint: res.lanFingerprint || '',
+      lanDeviceId: res.lanDeviceId || ''
+    };
+    toast(`已绑定内网直连 ${res.lanUrl || url}，下次打开将直接走内网`, { type: 'success', duration: 6000 });
+  }).catch((err) => {
+    toast(`绑定内网地址失败：${(err && err.message) || '未知错误'}`, { type: 'error', duration: 6000 });
+  });
+}
+
 function autoBindLan() {
   const netApi = window.fnos && window.fnos.net;
   if (!netApi || !netApi.lanAuto) return;
@@ -1437,13 +1471,31 @@ function autoBindLan() {
   const host = String(server.url || '').replace(/^[a-z]+:\/\//i, '').split(/[/:?#]/)[0].toLowerCase();
   if (!/(^|\.)(fnos\.net|5ddd\.com)$/.test(host)) return;
   if (state.settings && state.settings.lanPrefer === false) return;
-  /* 已绑定也问一次：旧地址不通（换网 / 换 IP）时主进程会按指纹改绑，对不上就不动 */
+  /* 已绑定也会问一次：旧地址不通（换网 / 换 IP）时主进程只在「设备标识仍是同一台」时才改绑 */
   netApi.lanAuto({}).then((res) => {
-    if (!res || !res.ok || !res.auto) return;
-    state.server = { ...state.server, lanUrl: res.lanUrl, lanFingerprint: res.lanFingerprint, lanDeviceId: res.lanDeviceId || '' };
-    toast(res.rebind
-      ? `内网地址已自动更新为 ${res.lanUrl}`
-      : `已自动识别内网地址 ${res.lanUrl}，下次打开将直接走内网`, { duration: 6000 });
+    if (!res) return;
+    if (res.ok && res.auto) {
+      state.server = { ...state.server, lanUrl: res.lanUrl, lanFingerprint: res.lanFingerprint, lanDeviceId: res.lanDeviceId || '' };
+      toast(`内网地址已自动更新为 ${res.lanUrl}（设备标识未变）`, { duration: 6000 });
+      return;
+    }
+    const detail = Array.isArray(res.detail) ? res.detail.filter((item) => item && item.url) : [];
+    if (!detail.length) return;
+    if (res.reason === 'ambiguous' || detail.length > 1) {
+      toast(`本网段发现 ${detail.length} 台飞牛设备，请到设置页确认要直连哪一台`, { duration: 8000 });
+      return;
+    }
+    const only = detail[0];
+    if (lanConfirmPending === only.url) return;
+    const key = only.url;
+    toast(`发现内网设备 ${only.url}（${lanDeviceLabel(only)}），不是这台请忽略`, {
+      duration: 12000,
+      action: {
+        label: '直连这台',
+        onClick: () => confirmLanBind(key)
+      }
+    });
+    lanConfirmPending = key;
   }).catch(() => {});
 }
 

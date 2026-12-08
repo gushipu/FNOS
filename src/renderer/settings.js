@@ -307,9 +307,14 @@ async function loadServers() {
           row.className = 'server-lan-candidate';
           const text = document.createElement('span');
           const fp = (item.fingerprint || '').slice(0, 12);
-          text.textContent = item.encrypted
-            ? `${item.url}（加密，设备身份 ${fp}…）`
-            : `${item.url}（明文，无法校验身份）`;
+          const dev = (item.deviceId || '').slice(0, 8);
+          /* 3.5.3：优先显示设备标识——同一网段里同型号机器证书指纹各不相同，
+             但只有设备标识能在绑定后用于区分「换了 IP 还是换了机器」 */
+          text.textContent = !item.encrypted
+            ? `${item.url}（明文，无法校验身份）`
+            : (dev
+              ? `${item.url}（加密，设备标识 ${dev}…，指纹 ${fp}…）`
+              : `${item.url}（加密，证书指纹 ${fp}…，无设备标识）`);
           const use = makeButton('绑定这台', '', async () => {
             use.disabled = true;
             const bind = await api.net.lanBind({ serverId: server.id, lanUrl: item.url });

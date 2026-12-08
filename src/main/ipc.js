@@ -356,9 +356,11 @@ function fallbackFromLan(contents, failedUrl) {
   return true;
 }
 
-/* ── 自动探测绑定（3.4.3）──────────────────────────────────────
-   FN ID 登录后不再要求用户手动「扫描并绑定」：本机网段里只有一台飞牛时自动绑定，
-   扫到多台则不自动选（避免把别人家的 NAS 绑成自己的），交回设置页由用户确认。 */
+/* ── 内网直连探测（3.5.3 修正归属判定）─────────────────────────
+   3.4.3 的做法是「网段里只有一台飞牛就自动绑定」，这在公司网、合租房里会把别人的 NAS
+   绑成当前设备，而且绑定后 resolve() 用自己写下的锚点复核，永远判「身份一致」，报不出来。
+   3.5.3 起：未绑定时只探测、只回传候选，绝不写锚点；唯一自动绑定发生在「已绑定设备的旧
+   地址失效、新地址设备标识与绑定记录一致」的改绑场景（那是同一台机器换 IP，有据可依）。 */
 const AUTO_BIND_COOLDOWN = 5 * 60 * 1000;
 let autoBindBusy = null;
 let autoBindAt = 0;
@@ -395,7 +397,7 @@ async function autoBindRun(input) {
     const alive = await lan.reachable(bound, 900);
     if (alive) return { ok: true, bound: true, skipped: true, lanUrl: bound };
     const probe = await lan.autoBind(server, { force: true });
-    if (!probe.ok) return { ok: false, reason: probe.reason, candidates: probe.candidates, list: probe.list };
+    if (!probe.ok) return { ok: false, reason: probe.reason, candidates: probe.candidates, list: probe.list, detail: probe.detail || [] };
     /* 新地址必须还是「同一台设备」：有设备标识就按标识比，只有旧指纹的绑定才退回比指纹 */
     const expectedDevice = String(server.lanDeviceId || '').toLowerCase();
     const expectedFingerprint = String(server.lanFingerprint || '').toLowerCase();
@@ -405,13 +407,37 @@ async function autoBindRun(input) {
       ? Boolean(probeDevice) && probeDevice === expectedDevice
       : Boolean(expectedFingerprint) && probeFingerprint === expectedFingerprint;
     if (!sameDevice) {
-      return { ok: false, reason: 'identity-mismatch', candidates: probe.candidates };
+      return { ok: false, reason: 'identity-mismatch', candidates: probe.candidates, detail: probe.detail || [] };
     }
     return applyAutoBind(server, probe, true);
   }
+  /* 3.5.3：未绑定内网地址时一律不写身份锚点。
+     「本网段只有一台飞牛」只说明局域网上跑着一台飞牛，完全不说明它属于这个 FN ID：
+     公司网 / 合租房里扫到的唯一一台大概率是别人的机器，写进锚点后还会被 resolve() 当成
+     「身份已确认」自我印证，复核永远不会报警。首次绑定必须由用户看到设备标识后确认。 */
   const probe = await lan.autoBind(server, { force: Boolean(input.force) });
-  if (!probe.ok) return { ok: false, reason: probe.reason, candidates: probe.candidates, list: probe.list };
-  return applyAutoBind(server, probe, false);
+  if (!probe.ok) {
+    return {
+      ok: false,
+      reason: probe.reason,
+      candidates: probe.candidates,
+      list: probe.list,
+      detail: probe.detail || []
+    };
+  }
+  return {
+    ok: false,
+    reason: 'needs-confirm',
+    candidates: probe.candidates,
+    list: probe.list,
+    detail: probe.detail || [],
+    candidate: {
+      url: probe.lanUrl,
+      deviceId: probe.deviceId || '',
+      fingerprint: probe.fingerprint || '',
+      label: (probe.detail && probe.detail[0] && probe.detail[0].label) || ''
+    }
+  };
 }
 
 /** 自动绑定入口：并发去重 + 冷却，避免反复全段扫描 */
@@ -890,6 +916,9 @@ function register() {
           protocol: item.protocol,
           encrypted: item.protocol === 'https',
           fingerprint: item.fingerprint || '',
+          /* 3.5.3：同型号 NAS 的页面、证书 Subject 都可能完全一样，只有设备标识能区分，
+             设置页要把它显示出来，用户才分得清哪台是自己的 */
+          deviceId: item.deviceId || '',
           verified: !!item.verified
         }))
       };
@@ -979,7 +1008,8 @@ function register() {
     }
   });
 
-  /* 自动探测绑定：登录后静默识别本网段内的飞牛，只有唯一一台时才自动绑定。
+  /* 内网探测：识别本网段内的飞牛并回传候选。未绑定时只回传候选（reason=needs-confirm /
+     ambiguous），由渲染层展示设备身份、用户点确认后再走 net:lan-bind 落锚点。
      关闭内网直连开关、或设备本身就不是 FN ID（已是纯 IP）时直接跳过。 */
   ipcMain.handle('net:lan-auto', async (event, payload) => {
     const input = payload || {};
@@ -1825,18 +1855,17 @@ function register() {
     broadcast('tab:fullscreen', { fullscreen: !!active });
   });
 
-  /* 启动后静默探测一次：FN ID 设备若还没绑内网地址，自动识别并绑定，用户无需手动操作 */
+  /* 启动后静默探测一次：只把本网段发现的飞牛候选广播给渲染层，由用户决定是否直连。
+     3.5.3 起不再在这里自动写绑定记录——扫到唯一一台不等于那台就是当前 FN ID 对应的设备。 */
   setTimeout(() => {
     try {
       const settings = store.getSettings();
       if (settings.lanPrefer === false) return;
       const server = store.activeServer();
       if (!server || server.lanUrl) return;
-      autoBindOnce({}).then((res) => {
-        if (res && res.ok && res.auto) broadcast('lan:auto-bound', res);
-      }).catch(() => {});
+      probeLan(server).catch(() => {});
     } catch (err) {
-      /* 自动绑定失败不影响启动，用户仍可在设置页手动绑定 */
+      /* 探测失败不影响启动，用户仍可在设置页手动检测内网 */
     }
   }, 2500);
 

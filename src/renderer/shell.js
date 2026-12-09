@@ -1447,7 +1447,7 @@ function confirmLanBind(url) {
   if (!netApi || !netApi.lanBind) return;
   const server = state.server || {};
   if (!server.id || !url) return;
-  netApi.lanBind({ serverId: server.id, lanUrl: url }).then((res) => {
+  netApi.lanBind({ serverId: server.id, lanUrl: url, confirm: true }).then((res) => {
     if (!res || !res.ok) {
       toast(`直连该地址失败：${(res && (res.error || res.reason)) || '未知原因'}`, { type: 'error', duration: 6000 });
       return;

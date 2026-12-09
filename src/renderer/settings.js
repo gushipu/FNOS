@@ -255,7 +255,7 @@ async function loadServers() {
       const anchorLabel = deviceIdShort ? '设备标识' : '证书指纹';
       lanText.textContent = server.lanUrl
         ? `内网直连：${server.lanUrl}${anchorShort ? `（${anchorLabel} ${anchorShort}…）` : '（明文，无身份记录）'}｜保存地址仍是 FN ID｜容器应用同样直连内网端口，容器内页面统一走内网地址`
-        : '内网直连：尚未绑定。应用启动时会自动探测本机网段并绑定（本网段内只有一台飞牛时才自动绑定，扫到多台需在此手动选择），绑定后容器内页面统一走内网地址';
+        : '内网直连：尚未绑定。应用只在启动时探测本网段并把候选交给你确认，不会自动绑定；点「检测内网」后选择属于你的那台设备，绑定记录里会写入它的设备标识，之后只认这台';
 
       const statusRow = document.createElement('div');
       statusRow.className = 'server-lan-status';
@@ -315,17 +315,23 @@ async function loadServers() {
             : (dev
               ? `${item.url}（加密，设备标识 ${dev}…，指纹 ${fp}…）`
               : `${item.url}（加密，证书指纹 ${fp}…，无设备标识）`);
+          /* confirm：用户亲手点了这台设备才算确认。主进程会用已保存的设备标识复核，
+             对不上就拒绝——换机器必须先「解除绑定」，不允许静默改写成另一台。 */
           const use = makeButton('绑定这台', '', async () => {
             use.disabled = true;
-            const bind = await api.net.lanBind({ serverId: server.id, lanUrl: item.url });
+            const bind = await api.net.lanBind({ serverId: server.id, lanUrl: item.url, confirm: true });
             if (bind && bind.ok) {
               if (typeof toast === 'function') toast(`已绑定内网地址 ${item.url}`);
               loadServers();
               return;
             }
             use.disabled = false;
-            use.textContent = '绑定失败';
-            setTimeout(() => { use.textContent = '绑定这台'; }, 1800);
+            use.textContent = bind && bind.reason === 'device-mismatch' ? '不是这台' : '绑定失败';
+            if (typeof toast === 'function') {
+              toast((bind && bind.error) || '绑定失败：该地址不可用', { type: 'error', duration: 8000 });
+            }
+            setTimeout(() => { use.textContent = '绑定这台'; }, 2600);
+            loadServers();
           });
           row.appendChild(text);
           row.appendChild(use);
@@ -367,10 +373,14 @@ async function loadServers() {
             loadServers();
           }));
         }
-        lanRow.appendChild(makeButton('清除', '', async () => {
-          await api.net.lanBind({ serverId: server.id, lanUrl: '' });
+        const unbind = makeButton('解除绑定', '', async () => {
+          const res = await api.net.lanBind({ serverId: server.id, lanUrl: '' });
+          if (typeof toast === 'function') {
+            toast(res && res.ok ? '已解除内网直连绑定，FN 通道不受影响；换设备请重新检测并绑定' : '解除绑定失败');
+          }
           loadServers();
-        }));
+        });
+        lanRow.appendChild(unbind);
       }
       lanRow.appendChild(candidates);
       card.appendChild(lanRow);

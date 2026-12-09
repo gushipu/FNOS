@@ -155,25 +155,58 @@ async function probeLan(server, options) {
 }
 
 /* 绑定内网地址前先确认这个地址到底是什么设备，并取回它的身份指纹 */
-async function bindLan(server, lanUrl) {
+/* ── 内网绑定归属守卫（3.5.4）─────────────────────────────────
+   绑定记录里的设备标识（或证书指纹）就是「这台 FN ID 属于哪台 NAS」的唯一基准。
+   3.5.3 只做到「首次不自动写锚点」，用户手动绑定时仍然是「谁在线就绑谁」，
+   于是换个地址再绑一次照样能绑到局域网里另一台飞牛。3.5.4 起：
+   - 已绑定设备时，新地址必须对上已有锚点，对不上一律拒绝，绝不改写锚点；
+   - 确需更换 NAS，只能先显式解绑（lanUrl 置空）再绑定，让「换机器」这件事暴露给用户；
+   - 没有锚点时的首次绑定必须带用户显式确认，程序化路径无法落盘。 */
+function shortIdent(value) {
+  const text = String(value || '');
+  return text ? `${text.slice(0, 8)}…` : '无身份记录';
+}
+
+async function bindLan(server, lanUrl, options) {
+  const opts = options || {};
   const normalized = lan.normalizeLan(lanUrl);
   if (!normalized) return { ok: false, error: '内网地址无效：请填写局域网 IP，例如 192.168.1.20:5667' };
   const identity = await lan.identify(normalized);
   if (!identity || !identity.ok) {
-    if (identity && identity.reason === 'protocol-mismatch') {
-      return { ok: false, error: '该端口没有 HTTP 明文服务：请填写 https:// 地址或正确端口' };
-    }
+    if (identity && identity.reason === 'protocol-mismatch') return { ok: false, error: '该端口没有 HTTP 明文服务：请填写 https:// 地址或正确端口' };
     return { ok: false, error: '该地址当前不可达，请确认设备在线并处于同一局域网' };
   }
-  /* 身份锚点优先取证书里的设备唯一标识：证书续期只变指纹、不变标识，
-     用标识绑定就不会因为对方换了张证书而判定「换了台机器」。指纹留作兜底。 */
   const certIdentity = identity.encrypted ? await lan.tlsIdentity(normalized) : { fingerprint: '', deviceId: '', sign: '' };
-  const fingerprint = (certIdentity && certIdentity.fingerprint) || identity.fingerprint || '';
-  const deviceId = (certIdentity && certIdentity.deviceId) || '';
-  if (identity.encrypted && !fingerprint && !deviceId) {
-    /* 加密绑定必须带锚点，否则运行时永远判定「绑定未确认」，绑了也用不上 */
-    return { ok: false, error: '无法读取该地址的 TLS 证书，不能完成身份绑定：请确认端口是 NAS 的 HTTPS 入口，或改用 FN ID' };
+  const fingerprint = String((certIdentity && certIdentity.fingerprint) || identity.fingerprint || '').toLowerCase();
+  const deviceId = String((certIdentity && certIdentity.deviceId) || '').toLowerCase();
+  if (identity.encrypted && !fingerprint && !deviceId) return { ok: false, error: '无法读取该地址的 TLS 证书，不能完成身份绑定：请确认端口是 NAS 的 HTTPS 入口，或改用 FN ID' };
+
+  const boundDevice = String(server.lanDeviceId || '').toLowerCase();
+  const boundFingerprint = String(server.lanFingerprint || '').toLowerCase();
+  const boundUrl = String(server.lanUrl || '');
+  const hasAnchor = Boolean(boundDevice || boundFingerprint);
+  const sameDevice = boundDevice
+    ? Boolean(deviceId) && deviceId === boundDevice
+    : (boundFingerprint ? Boolean(fingerprint) && fingerprint === boundFingerprint : false);
+  if (hasAnchor && !sameDevice && opts.replace !== true) {
+    log.warn(`拒绝把内网绑定改写到另一台设备：${boundUrl || '（未记录）'} -> ${normalized}`);
+    return {
+      ok: false,
+      reason: 'device-mismatch',
+      error: `该地址不是已绑定的设备：当前绑定 ${boundUrl || '（未记录）'}（设备 ${shortIdent(boundDevice || boundFingerprint)}），本次地址属于另一台设备（设备 ${shortIdent(deviceId || fingerprint)}）。如确实更换了 NAS，请先「解除绑定」再绑定新地址`,
+      bound: { url: boundUrl, deviceId: boundDevice, fingerprint: boundFingerprint },
+      candidate: { url: normalized, deviceId, fingerprint }
+    };
   }
+  if (!hasAnchor && opts.confirm !== true) {
+    return {
+      ok: false,
+      reason: 'needs-confirm',
+      error: '首次绑定内网地址需要用户确认：请从扫描结果里选定这台设备后再绑定',
+      candidate: { url: normalized, deviceId, fingerprint }
+    };
+  }
+
   const updated = store.updateServer(server.id, {
     lanUrl: normalized,
     lanFingerprint: fingerprint,
@@ -366,9 +399,12 @@ let autoBindBusy = null;
 let autoBindAt = 0;
 
 async function applyAutoBind(server, probe, rebind) {
-  const bound = await bindLan(server, probe.lanUrl);
+  /* 自动改绑只允许在同一台设备上发生：bindLan 的归属守卫会再校验一次锚点，
+     对不上就按身份不符处理，绝不把绑定改写成语义上的「另一台机器」 */
+  const bound = await bindLan(server, probe.lanUrl, { replace: false });
   if (!bound || bound.ok === false) {
-    return { ok: false, reason: (bound && bound.error) || 'bind-failed', candidates: probe.candidates };
+    const reason = (bound && bound.reason === 'device-mismatch') ? 'identity-mismatch' : ((bound && bound.error) || 'bind-failed');
+    return { ok: false, reason, candidates: probe.candidates, detail: probe.detail || [] };
   }
   const updated = unpackServer(bound);
   broadcast('server:list-changed', store.listServers());
@@ -831,7 +867,12 @@ function register() {
     try {
       const payload = id && typeof id === 'object' ? id : { id, patch };
       const targetId = id && typeof id === 'object' ? payload.id : id;
-      const result = store.updateServer(targetId, (id && typeof id === 'object' ? payload.patch : patch) || {});
+      const rawPatch = (id && typeof id === 'object' ? payload.patch : patch) || {};
+      /* 内网绑定只能经 net:lan-bind 的归属校验写入；这里把 lan* 字段全部剥掉，
+         避免任何「改名 / 改设置」的顺手调用把绑定记录改到别的设备上 */
+      const safePatch = { ...rawPatch };
+      ['lanUrl', 'lanFingerprint', 'lanDeviceId', 'lanCertSign', 'lanBoundAt', 'lanBoundNet'].forEach((key) => { delete safePatch[key]; });
+      const result = store.updateServer(targetId, safePatch);
       if (!result || result.ok === false) return result || { ok: false, error: '更新失败' };
       const server = unpackServer(result);
       broadcast('server:list-changed', store.listServers());
@@ -934,10 +975,14 @@ function register() {
       const input = payload || {};
       const server = store.findServer(input.serverId);
       if (!server) return { ok: false, error: '设备不存在' };
+      /* confirm：渲染层由用户点了「绑定这台」才为 true；replace：用户已显式解绑后再绑定新设备 */
       const bound = input.lanUrl
-        ? await bindLan(server, input.lanUrl)
+        ? await bindLan(server, input.lanUrl, { confirm: input.confirm === true, replace: input.replace === true })
         : store.updateServer(server.id, { lanUrl: '' });
-      if (!bound || bound.ok === false) return bound || { ok: false, error: '设置内网地址失败' };
+      if (!bound || bound.ok === false) {
+        const fail = bound || { ok: false, error: '设置内网地址失败' };
+        return { ok: false, error: fail.error || '设置内网地址失败', reason: fail.reason || '', bound: fail.bound || null, candidate: fail.candidate || null };
+      }
       const updated = unpackServer(bound);
       broadcast('server:list-changed', store.listServers());
       let runtime = null;

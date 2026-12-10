@@ -59,7 +59,7 @@ contextBridge.exposeInMainWorld('fnos', {
     diagnose: (payload) => invoke('net:diagnose', payload),
     openLocalNetwork: () => invoke('net:open-local-network'),
     /* 内网直连：扫描本机网段 / 绑定内网地址 / 复核已绑定身份 / 查看当前线路 */
-    lanScan: () => invoke('net:lan-scan'),
+    lanScan: (payload) => invoke('net:lan-scan', payload),
     lanBind: (payload) => invoke('net:lan-bind', payload),
     lanVerify: (payload) => invoke('net:lan-verify', payload),
     /* 自动探测绑定：登录后不必手动扫描，本网段只有一台飞牛时自动绑定 */

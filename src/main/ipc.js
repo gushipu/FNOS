@@ -10,6 +10,7 @@ const {
 const store = require('./store');
 const addr = require('./addr');
 const lan = require('./lan');
+const hwid = require('./hwid');
 const containers = require('./containers');
 const windows = require('./windows');
 const tabs = require('./tabs');
@@ -167,6 +168,77 @@ function shortIdent(value) {
   return text ? `${text.slice(0, 8)}…` : '无身份记录';
 }
 
+/* ── 硬件归属基准（3.6.1）────────────────────────────────────────────
+   3.6.0 只用硬件 UUID 支撑「自动绑定」的自动确认，手动绑定路径（设置页「绑定这台」、
+   主窗「直连这台」）完全没走这个判据：只要该设备没有锚点（新设备、或刚点了「解除绑定」），
+   点哪个候选就能绑哪台，于是照样能把 A 的 FN ID 绑到内网的 B。
+   3.6.1 把硬件身份升级为「归属基准」，并下移到唯一写盘入口 bindLan()：
+   基准取「该设备已记录的 lanUuid」或「FN 通道匿名读到的 bios.system.uuid」，
+   与候选地址读到的 UUID 不一致即拒绝，且不受 confirm / replace 影响。 */
+const HWID_TIMEOUT = 3500;
+const HWID_CONCURRENCY = 3;
+const ownerUuidCache = new Map();
+
+/**
+ * 取该设备「应该属于哪台物理机」的硬件 UUID 基准。
+ * @param {object} server store 中的设备记录
+ * @returns {Promise<{ok:boolean,matchKey:string,uuid:string,hostName:string,source:string,error:string}>}
+ */
+async function ownerHwid(server) {
+  const saved = String((server && server.lanUuid) || '').toLowerCase();
+  if (saved) return { ok: true, matchKey: saved, uuid: saved, hostName: '', source: 'record', error: '' };
+  const url = String((server && server.url) || '');
+  if (!url) return { ok: false, matchKey: '', uuid: '', hostName: '', source: 'none', error: 'no-url' };
+  const cached = ownerUuidCache.get(url);
+  if (cached && cached.ok) return cached;
+  const res = await hwid.probe(url, { timeout: HWID_TIMEOUT });
+  const out = {
+    ok: Boolean(res && res.ok && res.matchKey),
+    matchKey: String((res && res.matchKey) || ''),
+    uuid: String((res && res.uuid) || ''),
+    hostName: String((res && res.hostName) || ''),
+    source: 'fn',
+    error: String((res && res.error) || '')
+  };
+  /* 只缓存成功结果：FN 通道偶发不可达不能被固化成长期结论 */
+  if (out.ok) ownerUuidCache.set(url, out);
+  return out;
+}
+
+/**
+ * 给扫描结果补上硬件身份：标出哪些候选和当前 FN 设备是同一台物理机。
+ * @param {object|null} server 当前设备
+ * @param {Array} list discover 出的候选
+ */
+async function annotateHwid(server, list) {
+  const owner = server ? await ownerHwid(server) : { ok: false, matchKey: '', uuid: '', source: 'none', error: '' };
+  const probes = new Map();
+  const targets = list.filter((item) => item && item.protocol === 'https');
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < targets.length) {
+      const item = targets[cursor];
+      cursor += 1;
+      probes.set(item.url, await hwid.probe(item.url, { timeout: HWID_TIMEOUT }));
+    }
+  };
+  const workers = [];
+  for (let index = 0; index < Math.min(HWID_CONCURRENCY, targets.length); index += 1) workers.push(worker());
+  await Promise.all(workers);
+  return {
+    owner,
+    decorate(item) {
+      const probe = probes.get(item.url) || null;
+      const key = String((probe && probe.matchKey) || '');
+      return {
+        /* matched：确认同一台；mismatch：确认是另一台；unknown：读不到硬件身份 */
+        hwidState: owner.ok && key ? (key === owner.matchKey ? 'matched' : 'mismatch') : 'unknown',
+        hostName: String((probe && probe.hostName) || '')
+      };
+    }
+  };
+}
+
 async function bindLan(server, lanUrl, options) {
   const opts = options || {};
   const normalized = lan.normalizeLan(lanUrl);
@@ -198,6 +270,41 @@ async function bindLan(server, lanUrl, options) {
       candidate: { url: normalized, deviceId, fingerprint }
     };
   }
+
+  /* 3.6.1：硬件归属校验。锚点已对上，说明就是同一台，直接放行；
+     其余情况（首次绑定、刚解除绑定、显式 replace 换机器）一律拿物理机 UUID 复核：
+     对不上就是另一台飞牛，confirm 与 replace 都不能放行。 */
+  let hwidKey = '';
+  let hwidState = sameDevice ? 'matched' : 'unknown';
+  let ownerKey = '';
+  let ownerName = '';
+  let candidateName = '';
+  if (!sameDevice && identity.encrypted) {
+    const [owner, probe] = await Promise.all([
+      ownerHwid(server),
+      hwid.probe(normalized, { timeout: HWID_TIMEOUT })
+    ]);
+    ownerKey = String((owner && owner.matchKey) || '');
+    ownerName = String((owner && owner.hostName) || '');
+    hwidKey = String((probe && probe.matchKey) || '');
+    candidateName = String((probe && probe.hostName) || '');
+    if (ownerKey && hwidKey) {
+      hwidState = ownerKey === hwidKey ? 'matched' : 'mismatch';
+    } else {
+      /* 读不到基准或读不到候选身份：维持 unknown，交由 confirm 决定是否落盘 */
+      hwidState = 'unknown';
+    }
+    if (hwidState === 'mismatch') {
+      log.warn(`拒绝把内网直连绑到另一台设备（硬件身份不一致）：${server.url} -> ${normalized}`);
+      return {
+        ok: false,
+        reason: 'hwid-mismatch',
+        error: `该地址是另一台飞牛：当前设备（${ownerName || '主机名未知'}）与 ${normalized}（${candidateName || '主机名未知'}）的硬件身份不一致。内网直连只能绑定当前设备本身，如需连接另一台请先新增设备`,
+        bound: { url: boundUrl || '', deviceId: boundDevice, fingerprint: boundFingerprint, uuid: ownerKey },
+        candidate: { url: normalized, deviceId, fingerprint, uuid: hwidKey }
+      };
+    }
+  }
   if (!hasAnchor && opts.confirm !== true) {
     return {
       ok: false,
@@ -211,18 +318,22 @@ async function bindLan(server, lanUrl, options) {
     lanUrl: normalized,
     lanFingerprint: fingerprint,
     lanDeviceId: deviceId,
-    lanCertSign: (certIdentity && certIdentity.sign) || ''
+    lanCertSign: (certIdentity && certIdentity.sign) || '',
+    /* 3.6.1：硬件 UUID 一并落盘，之后即使 FN 通道不可达也能继续按物理机判归属 */
+    lanUuid: hwidKey || String(server.lanUuid || '').toLowerCase()
   });
   if (!updated || updated.ok === false) return { ok: false, error: (updated && updated.error) || '记录内网地址失败' };
   const anchor = deviceId ? '设备标识已校验' : (fingerprint ? 'TLS 指纹已校验' : '明文');
-  log.info(`已绑定内网直连「${server.name || server.url}」-> ${normalized}（${anchor}）`);
+  log.info(`已绑定内网直连「${server.name || server.url}」-> ${normalized}（${anchor}，硬件身份 ${hwidState}）`);
   return {
     ok: true,
     server: unpackServer(updated),
     lanUrl: normalized,
     lanFingerprint: fingerprint,
     lanDeviceId: deviceId,
+    lanUuid: hwidKey || '',
     lanAnchor: deviceId ? 'device' : (fingerprint ? 'fingerprint' : 'plaintext'),
+    hwidState,
     encrypted: !!identity.encrypted
   };
 }
@@ -895,7 +1006,7 @@ function register() {
       /* 内网绑定只能经 net:lan-bind 的归属校验写入；这里把 lan* 字段全部剥掉，
          避免任何「改名 / 改设置」的顺手调用把绑定记录改到别的设备上 */
       const safePatch = { ...rawPatch };
-      ['lanUrl', 'lanFingerprint', 'lanDeviceId', 'lanCertSign', 'lanBoundAt', 'lanBoundNet'].forEach((key) => { delete safePatch[key]; });
+      ['lanUrl', 'lanFingerprint', 'lanDeviceId', 'lanCertSign', 'lanUuid', 'lanBoundAt', 'lanBoundNet'].forEach((key) => { delete safePatch[key]; });
       const result = store.updateServer(targetId, safePatch);
       if (!result || result.ok === false) return result || { ok: false, error: '更新失败' };
       const server = unpackServer(result);
@@ -970,22 +1081,38 @@ function register() {
   });
 
   /* 扫描本机所在网段，供设置页手动选择内网地址。扫描结果只是候选，绑定必须由用户确认。 */
-  ipcMain.handle('net:lan-scan', async () => {
+  ipcMain.handle('net:lan-scan', async (event, payload) => {
     try {
+      const input = payload || {};
+      const server = input.serverId ? store.findServer(input.serverId) : (store.activeServer() || null);
       const list = await lan.discover({ force: true });
+      /* 3.6.1：把「这台候选到底是不是当前设备」直接算给用户看，
+         不再让用户凭设备标识盲选 */
+      const tagged = await annotateHwid(server, list);
       return {
         ok: true,
-        list: list.map((item) => ({
-          url: item.url,
-          label: item.label,
-          protocol: item.protocol,
-          encrypted: item.protocol === 'https',
-          fingerprint: item.fingerprint || '',
-          /* 3.5.3：同型号 NAS 的页面、证书 Subject 都可能完全一样，只有设备标识能区分，
-             设置页要把它显示出来，用户才分得清哪台是自己的 */
-          deviceId: item.deviceId || '',
-          verified: !!item.verified
-        }))
+        owner: {
+          ok: !!tagged.owner.ok,
+          hostName: tagged.owner.hostName || '',
+          uuid: tagged.owner.uuid || '',
+          source: tagged.owner.source || ''
+        },
+        list: list.map((item) => {
+          const hw = tagged.decorate(item);
+          return {
+            url: item.url,
+            label: item.label,
+            protocol: item.protocol,
+            encrypted: item.protocol === 'https',
+            fingerprint: item.fingerprint || '',
+            /* 3.5.3：同型号 NAS 的页面、证书 Subject 都可能完全一样，只有设备标识能区分，
+               设置页要把它显示出来，用户才分得清哪台是自己的 */
+            deviceId: item.deviceId || '',
+            verified: !!item.verified,
+            hostName: hw.hostName,
+            hwidState: hw.hwidState
+          };
+        })
       };
     } catch (err) {
       return { ok: false, error: err.message, list: [] };

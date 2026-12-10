@@ -264,6 +264,7 @@ function updateServer(id, patch) {
       delete server.lanFingerprint;
       delete server.lanDeviceId;
       delete server.lanCertSign;
+      delete server.lanUuid;
       delete server.lanBoundAt;
       delete server.lanBoundNet;
       lan.clearCache(server.id);
@@ -287,9 +288,15 @@ function updateServer(id, patch) {
       server.lanFingerprint = String((patch && patch.lanFingerprint) || '').toLowerCase();
       server.lanDeviceId = String((patch && patch.lanDeviceId) || '').toLowerCase();
       server.lanCertSign = String((patch && patch.lanCertSign) || '').toLowerCase();
+      /* 3.6.1：硬件 UUID 只在拿到时覆盖，拿不到就沿用旧值（不清空归属基准） */
+      const boundUuid = String((patch && patch.lanUuid) || '').toLowerCase();
+      if (boundUuid) server.lanUuid = boundUuid;
       server.lanBoundAt = Date.now();
       server.lanBoundNet = lan.netGeneration();
     } else {
+      /* 3.6.1：解除内网绑定只清「内网直连」这件事本身；
+         lanUuid 是「这台 FN ID 属于哪台物理机」的归属事实，不随解绑丢失，
+         否则解绑后就没有基准去拦「把 A 绑到 B 的内网口」 */
       delete server.lanUrl;
       delete server.lanFingerprint;
       delete server.lanDeviceId;

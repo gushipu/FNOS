@@ -287,7 +287,7 @@ async function loadServers() {
         scanBtn.disabled = true;
         scanBtn.textContent = '检测中…';
         candidates.innerHTML = '';
-        const res = await api.net.lanScan();
+        const res = await api.net.lanScan({ serverId: server.id });
         const list = ((res && res.list) || []).filter((item) => item.verified);
         scanBtn.disabled = false;
         scanBtn.textContent = '检测内网';
@@ -296,6 +296,15 @@ async function loadServers() {
           return;
         }
         candidates.textContent = '';
+        /* 3.6.1：能读到当前设备的硬件身份时，候选直接标出「是不是这台」；
+           读不到就说明后面的绑定只能靠用户自己确认 */
+        const owner = (res && res.owner) || {};
+        if (!owner.ok) {
+          const warn = document.createElement('div');
+          warn.className = 'server-lan-tip';
+          warn.textContent = '读不到当前设备的硬件身份（FN 通道不可达），下面的候选无法自动辨认，绑定前请自行确认。';
+          candidates.appendChild(warn);
+        }
         if (list.length > 1) {
           const tip = document.createElement('div');
           tip.className = 'server-lan-tip';
@@ -308,16 +317,26 @@ async function loadServers() {
           const text = document.createElement('span');
           const fp = (item.fingerprint || '').slice(0, 12);
           const dev = (item.deviceId || '').slice(0, 8);
+          const foreign = item.hwidState === 'mismatch';
+          const tag = item.hwidState === 'matched' ? '【当前设备】' : (foreign ? '【另一台设备】' : '');
+          const name = item.hostName ? `${item.hostName} · ` : '';
           /* 3.5.3：优先显示设备标识——同一网段里同型号机器证书指纹各不相同，
              但只有设备标识能在绑定后用于区分「换了 IP 还是换了机器」 */
-          text.textContent = !item.encrypted
+          text.textContent = `${tag}${name}` + (!item.encrypted
             ? `${item.url}（明文，无法校验身份）`
             : (dev
               ? `${item.url}（加密，设备标识 ${dev}…，指纹 ${fp}…）`
-              : `${item.url}（加密，证书指纹 ${fp}…，无设备标识）`);
+              : `${item.url}（加密，证书指纹 ${fp}…，无设备标识）`));
           /* confirm：用户亲手点了这台设备才算确认。主进程会用已保存的设备标识复核，
-             对不上就拒绝——换机器必须先「解除绑定」，不允许静默改写成另一台。 */
-          const use = makeButton('绑定这台', '', async () => {
+             对不上就拒绝；3.6.1 起还会核对硬件 UUID，是另一台物理机就直接拒绝，
+             confirm 与「解除绑定后再绑」都绕不过去。 */
+          const use = makeButton(foreign ? '另一台设备' : '绑定这台', '', async () => {
+            if (foreign) {
+              if (typeof toast === 'function') {
+                toast('该地址是另一台飞牛：内网直连只能绑定当前设备；要连它请在设备列表里新增设备', { type: 'error', duration: 8000 });
+              }
+              return;
+            }
             use.disabled = true;
             const bind = await api.net.lanBind({ serverId: server.id, lanUrl: item.url, confirm: true });
             if (bind && bind.ok) {
@@ -326,7 +345,9 @@ async function loadServers() {
               return;
             }
             use.disabled = false;
-            use.textContent = bind && bind.reason === 'device-mismatch' ? '不是这台' : '绑定失败';
+            use.textContent = bind && bind.reason === 'hwid-mismatch'
+              ? '另一台设备'
+              : (bind && bind.reason === 'device-mismatch' ? '不是这台' : '绑定失败');
             if (typeof toast === 'function') {
               toast((bind && bind.error) || '绑定失败：该地址不可用', { type: 'error', duration: 8000 });
             }

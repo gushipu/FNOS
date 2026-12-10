@@ -1479,7 +1479,17 @@ function autoBindLan() {
       toast(`内网地址已自动更新为 ${res.lanUrl}（设备标识未变）`, { duration: 6000 });
       return;
     }
-    const detail = Array.isArray(res.detail) ? res.detail.filter((item) => item && item.url) : [];
+    const all = Array.isArray(res.detail) ? res.detail.filter((item) => item && item.url) : [];
+    /* 3.6.1：硬件身份命中的候选优先——命中项才是「这台设备」；
+       一台都没命中时不主动推荐别的机器，只说明情况 */
+    const hits = all.filter((item) => item.hwidMatched);
+    if (all.length && !hits.length && res.matchedBy !== 'hwid') {
+      if (all.length >= 1) {
+        toast('本网段发现飞牛设备，但硬件身份无法确认是当前设备，请到设置页「检测内网」里核对后手动绑定', { duration: 10000 });
+      }
+      return;
+    }
+    const detail = hits.length ? hits : all;
     if (!detail.length) return;
     if (res.reason === 'ambiguous' || detail.length > 1) {
       toast(`本网段发现 ${detail.length} 台飞牛设备，请到设置页确认要直连哪一台`, { duration: 8000 });

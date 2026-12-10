@@ -703,9 +703,26 @@ function register() {
   /* ---------------- 启动与全局 ---------------- */
   ipcMain.handle('app:boot', async () => {
     const stored = store.activeServer();
-    const current = stored ? (store.findServer(stored.id) || stored) : stored;
-    /* 启动时判定线路：只有身份校验通过的内网绑定才直连，其余继续用 FN ID。
-       3.3.x 会在启动时先阻塞 4 秒等自动扫描绑定，现有绑定都是用户确认过的，无需再等。 */
+    let current = stored ? (store.findServer(stored.id) || stored) : stored;
+    /* 3.6.1：FN ID 设备还没绑定内网地址时，先在启动阶段试一次自动绑定，再决定首个标签的地址。
+       3.3.x 曾无条件阻塞 4 秒等自动扫描，被判成启动慢；现在只在「本网段确实有候选、
+       且硬件 UUID 与 FN 通道一致」时才会落盘（归属判据见 autoBindRun），
+       所以这里最多等 3.5 秒，超时就先按 FN ID 打开，绑定结果交给渲染层的运行时切换兜底。 */
+    if (current && !current.lanUrl && store.getSettings().lanPrefer !== false && lan.isFnServer(current)) {
+      try {
+        const raced = await Promise.race([
+          autoBindRun({}),
+          new Promise((resolve) => setTimeout(() => resolve({ ok: false, reason: 'boot-timeout' }), 3500))
+        ]);
+        if (raced && raced.ok && raced.lanUrl) {
+          log.info(`启动阶段完成内网绑定：${raced.lanUrl}，首个标签直接走内网`);
+          current = store.findServer(current.id) || current;
+        }
+      } catch (err) {
+        log.warn(`启动阶段自动绑定失败：${(err && err.message) || err}`);
+      }
+    }
+    /* 启动时判定线路：只有身份校验通过的内网绑定才直连，其余继续用 FN ID。 */
     const server = current ? await runtimeServer(current) : current;
     const partition = server ? store.partitionOf(server.id) : 'persist:fnos';
     ensureSession(partition);

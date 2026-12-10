@@ -1458,10 +1458,61 @@ function confirmLanBind(url) {
       lanFingerprint: res.lanFingerprint || '',
       lanDeviceId: res.lanDeviceId || ''
     };
+    /* 页面还停在登录页时立刻换到内网地址，省掉「退出应用重开」这一步 */
+    if (switchDesktopToLan(res.lanUrl || url)) return;
     toast(`已绑定内网直连 ${res.lanUrl || url}，下次打开将直接走内网`, { type: 'success', duration: 6000 });
   }).catch((err) => {
     toast(`绑定内网地址失败：${(err && err.message) || '未知错误'}`, { type: 'error', duration: 6000 });
   });
+}
+
+/* 地址是否属于登录相关页面（路径或哈希路由） */
+function isLoginUrl(url) {
+  try {
+    const parsed = new URL(url);
+    const p = (parsed.pathname || '/').replace(/\/+$/, '') || '/';
+    const h = (parsed.hash || '').replace(/^#/, '').split('?')[0];
+    const hit = (value) => /^\/(login|signin|sign-in|auth|authz|redirect|welcome)(\/|$)/i.test(value || '');
+    return hit(p) || hit(h);
+  } catch (err) {
+    return false;
+  }
+}
+
+/* 绑定内网地址后，如果桌面标签还停在登录页（这次登录还没完成），
+   就地把标签换到内网地址：第一次登录本身就走内网，不必退出应用重开。
+   已经登录完成的页面不换，避免跨域会话失效把人踢回登录页。 */
+function switchDesktopToLan(lanUrl) {
+  if (!lanUrl) return false;
+  const desk = state.tabs.find((tab) => tab.kind === 'desktop');
+  if (!desk || !desk.view || !desk.view.loadURL) return false;
+  let current = '';
+  try {
+    current = desk.view.getURL();
+  } catch (err) {
+    return false;
+  }
+  if (!current || !isLoginUrl(current)) return false;
+  let sameOrigin = false;
+  try {
+    sameOrigin = new URL(current).origin === new URL(lanUrl).origin;
+  } catch (err) {
+    return false;
+  }
+  if (sameOrigin) return false;
+  desk.url = lanUrl;
+  desk.baseUrl = lanUrl;
+  state.baseUrl = lanUrl;
+  try {
+    desk.view.loadURL(lanUrl);
+  } catch (err) {
+    return false;
+  }
+  /* 主进程侧桌面标签的 baseUrl 同步更新，后续登录跳转才按新地址判定 */
+  registerTab(desk);
+  saveSession();
+  toast(`已启用内网直连 ${lanUrl}，本次登录直接走内网`, { type: 'success', duration: 6000 });
+  return true;
 }
 
 function autoBindLan() {
@@ -1474,9 +1525,18 @@ function autoBindLan() {
   /* 已绑定也会问一次：旧地址不通（换网 / 换 IP）时主进程只在「设备标识仍是同一台」时才改绑 */
   netApi.lanAuto({}).then((res) => {
     if (!res) return;
-    if (res.ok && res.auto) {
-      state.server = { ...state.server, lanUrl: res.lanUrl, lanFingerprint: res.lanFingerprint, lanDeviceId: res.lanDeviceId || '' };
-      toast(`内网地址已自动更新为 ${res.lanUrl}（设备标识未变）`, { duration: 6000 });
+    if (res.ok && res.lanUrl) {
+      state.server = {
+        ...state.server,
+        lanUrl: res.lanUrl,
+        lanFingerprint: res.lanFingerprint || (state.server && state.server.lanFingerprint) || '',
+        lanDeviceId: res.lanDeviceId || (state.server && state.server.lanDeviceId) || ''
+      };
+      /* 本次启动是首次登录（页面还在登录页）：直接换到内网地址，登录本身就走内网 */
+      if (switchDesktopToLan(res.lanUrl)) return;
+      if (res.auto) {
+        toast(`内网地址已自动更新为 ${res.lanUrl}（设备标识未变）`, { duration: 6000 });
+      }
       return;
     }
     const all = Array.isArray(res.detail) ? res.detail.filter((item) => item && item.url) : [];

@@ -14,6 +14,12 @@ const DESKTOP_PATHS = new Set([
   '/redirect'
 ]);
 
+/* 登录流程路径：首次用 FN ID 登录时，飞牛前端会从登录页跳到业务路由。
+   这些跳转属于登录流程本身，必须留在桌面标签内——否则一次登录会多出一个标签，
+   桌面标签又被拉回首页，两个标签的地址都还是 FN ID 域名。 */
+const LOGIN_PATHS = new Set(['/login', '/signin', '/auth', '/redirect', '/welcome']);
+const LOGIN_FLOW_TTL = 10 * 60 * 1000;
+
 const OPEN_COOLDOWN = 1200;
 const registry = new Map();
 const recentOpens = new Map();
@@ -81,6 +87,14 @@ function staysOnDesktop(targetUrl, baseUrl) {
   return false;
 }
 
+/** 地址是否属于登录相关页面（同时看路径与哈希路由） */
+function isLoginUrl(url) {
+  const parsed = parse(url);
+  if (!parsed || !/^https?:/i.test(url || '')) return false;
+  const hit = (p) => Boolean(p) && (LOGIN_PATHS.has(p) || /^\/(login|signin|sign-in|auth|authz|redirect|welcome)(\/|$)/i.test(p));
+  return hit(parsed.path) || hit(hashPath(parsed.hash));
+}
+
 function notify(win, channel, payload) {
   const target = targetWindow(win);
   if (!target) return;
@@ -119,6 +133,9 @@ function registerTab(win, payload) {
     tabId: data.tabId,
     kind: data.kind === 'desktop' ? 'desktop' : 'web',
     baseUrl: data.baseUrl || '',
+    /* 标签当前停留的地址：判断「上一次是不是登录页」时用，contents.getURL()
+       在 pushState 之后已经变成新地址，拿不到跳转前的状态 */
+    lastUrl: data.baseUrl || '',
     win: targetWindow(win),
     registeredAt: Date.now()
   });
@@ -237,10 +254,29 @@ function attachContents(contents) {
     return { action: 'deny' };
   });
 
+  /* 记录标签当前地址，供「登录流程」判定使用 */
+  const touchUrl = (url) => {
+    const info = registry.get(contents.id);
+    if (info && url) info.lastUrl = url;
+  };
+  contents.on('did-navigate', (event, url) => touchUrl(url));
+  contents.on('did-navigate-in-page', (event, url) => touchUrl(url));
+
+  /* 登录流程判定：当前页面（或上一个地址）仍在登录页，说明这次跳转是登录过程的一部分，
+     无论跳到哪个业务路由都放行，让桌面标签自己走完，避免登录后多出一个标签。 */
+  const inLoginFlow = () => {
+    const info = registry.get(contents.id);
+    if (!info) return false;
+    if (Date.now() - (info.registeredAt || 0) > LOGIN_FLOW_TTL) return false;
+    const current = contents.isDestroyed() ? '' : contents.getURL();
+    return isLoginUrl(current) || isLoginUrl(info.lastUrl || '');
+  };
+
   contents.on('will-navigate', (event, url) => {
     const info = registry.get(contents.id);
     if (!info || info.kind !== 'desktop') return;
     if (!info.baseUrl) return;
+    if (inLoginFlow()) return;
     if (staysOnDesktop(url, info.baseUrl)) return;
     event.preventDefault();
     openTab(url, { win: info.win, kind: 'app', source: 'navigate' });
@@ -250,6 +286,7 @@ function attachContents(contents) {
   contents.on('will-redirect', (event, url) => {
     const info = registry.get(contents.id);
     if (!info || info.kind !== 'desktop' || !info.baseUrl) return;
+    if (inLoginFlow()) return;
     if (staysOnDesktop(url, info.baseUrl)) return;
     event.preventDefault();
     openTab(url, { win: info.win, kind: 'app', source: 'redirect' });
@@ -281,6 +318,11 @@ function attachContents(contents) {
 function handleRouteChange(sender, href) {
   const info = registry.get(sender.id);
   if (!info || info.kind !== 'desktop' || !info.baseUrl || !href) return false;
+  /* 登录流程内的 SPA 路由变化留在桌面标签：pushState 之后 getURL() 已经是新地址，
+     只能用上报前记录的 lastUrl 判断上一次是不是登录页 */
+  const fromLogin = isLoginUrl(info.lastUrl || '');
+  info.lastUrl = href;
+  if (fromLogin) return false;
   if (staysOnDesktop(href, info.baseUrl)) return false;
   const opened = openTab(href, { win: info.win, kind: 'app', source: 'route' });
   if (opened) restoreDesktop(sender, info);

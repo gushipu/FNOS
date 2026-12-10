@@ -254,8 +254,8 @@ async function loadServers() {
       const anchorShort = deviceIdShort || fingerprintShort;
       const anchorLabel = deviceIdShort ? '设备标识' : '证书指纹';
       lanText.textContent = server.lanUrl
-        ? `内网直连：${server.lanUrl}${anchorShort ? `（${anchorLabel} ${anchorShort}…）` : '（明文，无身份记录）'}｜保存地址仍是 FN ID｜容器应用同样直连内网端口，容器内页面统一走内网地址`
-        : '内网直连：尚未绑定。应用只在启动时探测本网段并把候选交给你确认，不会自动绑定；点「检测内网」后选择属于你的那台设备，绑定记录里会写入它的设备标识，之后只认这台';
+        ? `内网直连：${server.lanUrl}${anchorShort ? `（${anchorLabel} ${anchorShort}…）` : '（明文，无身份记录）'}｜保存地址仍是 FN ID｜容器应用走内网端口`
+        : '内网直连：未绑定。启动时自动探测本网段，硬件身份一致的设备自动绑定，无法确认时交由你选择';
 
       const statusRow = document.createElement('div');
       statusRow.className = 'server-lan-status';

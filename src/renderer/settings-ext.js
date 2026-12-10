@@ -121,7 +121,7 @@ async function renderPlayback() {
 
   host.appendChild(makeRow(
     '启用 MPV 播放内核',
-    '用于播放 HLS 直播流与网页播放器不支持的封装格式',
+    '播放 HLS 直播与网页不支持的编码',
     makeSwitch(currentSettings.mpvEnabled, async (checked) => {
       await patchSettings({ mpvEnabled: checked });
     })
@@ -129,13 +129,13 @@ async function renderPlayback() {
 
   host.appendChild(makeRow(
     '页面视频始终交给 MPV',
-    '关闭时仅当页面播放报错或多秒无画面才接管；开启后页面视频一开播就用内置 MPV 播放',
+    '开启后页面视频一律用 MPV 播放',
     makeSwitch(currentSettings.alwaysUseMpv === true, async (checked) => {
       await patchSettings({ alwaysUseMpv: checked });
     })
   ));
 
-  const pickRow = makeRow('MPV 可执行文件', '留空则使用安装包内置的 mpv，可手动指定本机 mpv 路径', makeButton('选择', async () => {
+  const pickRow = makeRow('MPV 可执行文件', '留空使用内置 mpv，可指定本机路径', makeButton('选择', async () => {
     const result = await api.mpv.pick();
     if (!result || !result.ok) {
       flash(statusLine, (result && result.error) || '未选择文件', 'warn');
@@ -149,7 +149,7 @@ async function renderPlayback() {
 
   host.appendChild(makeRow(
     '内嵌 MPV 窗口',
-    '启用后 MPV 画面贴在主窗口内；关闭则使用独立播放窗口',
+    '画面贴在主窗口内，关闭用独立窗口',
     makeSwitch(currentSettings.mpvEmbed, async (checked) => {
       await patchSettings({ mpvEmbed: checked });
     })
@@ -157,7 +157,7 @@ async function renderPlayback() {
 
   host.appendChild(makeRow(
     '硬件解码',
-    '自动由播放器判断；显卡兼容性问题时可改为关闭',
+    '默认自动判断，花屏时可关闭',
     makeSelect(currentSettings.mpvHwDecode || 'auto', [
       { value: 'auto', label: '自动（推荐）' },
       { value: 'dxva2', label: '兼容模式（DXVA2）' },
@@ -169,7 +169,7 @@ async function renderPlayback() {
 
   host.appendChild(makeRow(
     '缓存策略',
-    '网络波动时提高缓存可减少卡顿，代价是起播稍慢',
+    '提高缓存减少卡顿，起播稍慢',
     makeSelect(currentSettings.mpvCache || 'smooth', [
       { value: 'live', label: '极速起播' },
       { value: 'standard', label: '标准' },
@@ -189,7 +189,7 @@ async function renderPlayback() {
 
   host.appendChild(makeRow(
     '嗅探页面媒体',
-    '自动收集页面中的视频流地址，供内置 MPV 播放与下载使用',
+    '收集页面视频流地址供给 MPV',
     makeSwitch(currentSettings.sniffMedia, async (checked) => {
       await patchSettings({ sniffMedia: checked });
     })
@@ -283,7 +283,7 @@ async function renderSecurity() {
   }, 'primary'));
   passBox.appendChild(passState);
 
-  host.appendChild(makeRow('启动密码', '密码经系统密钥加密并派生存储，不会保存明文', null));
+  host.appendChild(makeRow('启动密码', '经系统密钥加密存储', null));
   host.appendChild(passBox);
 
   const clearPass = el('input', 'ext-input');
@@ -401,7 +401,7 @@ async function renderIntegration() {
 
   host.appendChild(makeRow(
     '显卡兼容模式',
-    '关闭硬件加速，解决花屏、黑屏、界面闪烁；切换后需重启应用',
+    '关闭硬件加速，需重启应用',
     makeSwitch(currentSettings.gpuCompatible, async (checked) => {
       await patchSettings({ gpuCompatible: checked });
       flash(note, '已保存，重启后生效', 'ok');
@@ -410,7 +410,7 @@ async function renderIntegration() {
 
   host.appendChild(makeRow(
     '启动时检查更新',
-    '每次启动从 GitHub 发布页比对最新版本',
+    '启动时从 GitHub 比对最新版本',
     makeSwitch(currentSettings.autoCheckUpdate, async (checked) => {
       await patchSettings({ autoCheckUpdate: checked });
     })
@@ -418,7 +418,7 @@ async function renderIntegration() {
 
   host.appendChild(makeRow(
     '应用快捷方式',
-    '在飞牛 NAS 网页中点击应用图标时，用独立窗口或系统默认程序打开',
+    '点击 NAS 应用图标时用独立窗口打开',
     makeSwitch(currentSettings.appShortcuts, async (checked) => {
       await patchSettings({ appShortcuts: checked });
     })

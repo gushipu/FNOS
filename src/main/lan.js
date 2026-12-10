@@ -24,6 +24,7 @@ const http = require('node:http');
 const https = require('node:https');
 
 const addr = require('./addr');
+const hwid = require('./hwid');
 
 const PROBE_TIMEOUT = 1200;
 const IDENTITY_TIMEOUT = 1500;
@@ -611,12 +612,55 @@ function markProbe(serverId, alive) {
 }
 
 /* ── 自动探测绑定 ───────────────────────────────────────────────
-   FN ID 登录后不必再手动点「扫描并绑定」：本机网段里若只有一台飞牛，直接把它记为
-   内网地址（绑定仍要带 TLS 指纹，运行时按指纹复核）；扫到多台时不自动选，交回设置页
-   由用户确认，避免把局域网里别人的 NAS 绑成自己的。 */
+   3.6.0 起用硬件身份判据替代「唯一设备」判据：
+   设备侧匿名开放的 appcgi.sysinfo.getHardwareInfo 同时能从 FN 通道与内网直连
+   取到 bios.system.uuid，两条路径取值相等即可确定「这台内网设备就是当前 FN ID
+   对应的那台物理机」，局域网里同时存在别人的 NAS 也不会误绑。
+   唯一设备判据仍然保留，作为硬件判据不可用时的兜底（UUID 读不到、FN 通道不可达、
+   设备离线）。两种情况都只产出候选，真正写盘仍由 ipc 层的 bindLan() 单一入口完成。 */
+
+/** 硬件身份探测超时：FN 通道要过中继，比内网普通探测给得宽松 */
+const HWID_TIMEOUT = 3500;
+const HWID_CONCURRENCY = 3;
+
+/**
+ * 用硬件 UUID 找出「属于这台 FN 设备」的内网候选。
+ * @param {object} server store 中的设备记录（url 为 FN 地址）
+ * @param {Array} candidates discover 出的飞牛候选
+ * @returns {Promise<{base:object,hits:Array,probes:Map<string,object>}>}
+ */
+async function matchByHardware(server, candidates) {
+  const empty = { ok: false, uuid: '', hostName: '', error: 'skip' };
+  const probes = new Map();
+  if (!candidates.length) return { base: empty, hits: [], probes };
+  const fnUrl = String((server && server.url) || '');
+  const base = fnUrl ? await hwid.probe(fnUrl, { timeout: HWID_TIMEOUT }) : empty;
+  if (!base.ok || !base.matchKey) return { base, hits: [], probes };
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < candidates.length) {
+      const item = candidates[cursor];
+      cursor += 1;
+      const res = await hwid.probe(item.url, { timeout: HWID_TIMEOUT });
+      probes.set(item.url, res);
+    }
+  };
+  const workers = [];
+  for (let index = 0; index < Math.min(HWID_CONCURRENCY, candidates.length); index += 1) {
+    workers.push(worker());
+  }
+  await Promise.all(workers);
+  /* 按候选原顺序回填命中项，保证结果稳定可解释 */
+  const hits = candidates.filter((item) => {
+    const res = probes.get(item.url);
+    return Boolean(res && res.ok && res.matchKey && res.matchKey === base.matchKey);
+  });
+  return { base, hits, probes };
+}
+
 async function autoBind(server, options) {
   const opts = options || {};
-  const out = { ok: false, reason: '', candidates: 0, lanUrl: '', fingerprint: '', list: [], detail: [] };
+  const out = { ok: false, reason: '', candidates: 0, lanUrl: '', fingerprint: '', list: [], detail: [], matchedBy: '' };
   if (!server || !isFnServer(server)) {
     out.reason = 'not-fn';
     return out;
@@ -634,30 +678,54 @@ async function autoBind(server, options) {
   });
   out.candidates = unique.length;
   out.list = unique.map((item) => item.url);
-  /* 3.5.3：连候选的设备身份一起带出去。只给 url 时渲染层无法展示「这是哪台机器」，
-     用户确认时看不到设备标识就只能盲选。 */
-  out.detail = unique.map((item) => ({
-    url: item.url,
-    label: item.label || '',
-    protocol: item.protocol || '',
-    encrypted: item.protocol === 'https',
-    deviceId: item.deviceId || '',
-    fingerprint: item.fingerprint || ''
-  }));
   if (!unique.length) {
     out.reason = 'not-found';
     return out;
   }
-  if (unique.length > 1) {
-    out.reason = 'ambiguous';
-    return out;
+
+  /* 硬件身份判定：FN 通道取基线 UUID，再与每个候选比对，命中即为同一台物理机 */
+  const matched = await matchByHardware(server, unique);
+  out.fnUuid = matched.base.uuid || '';
+  out.fnHostName = matched.base.hostName || '';
+  out.fnHwidError = matched.base.ok ? '' : matched.base.error || '';
+  const hits = matched.hits;
+  const hitUrls = new Set(hits.map((item) => item.url));
+
+  /* 3.5.3：连候选的设备身份一起带出去。只给 url 时渲染层无法展示「这是哪台机器」，
+     用户确认时看不到设备标识就只能盲选。3.6.0 追加硬件身份（主机名与是否命中）。 */
+  out.detail = unique.map((item) => {
+    const probe = matched.probes.get(item.url);
+    return {
+      url: item.url,
+      label: item.label || '',
+      protocol: item.protocol || '',
+      encrypted: item.protocol === 'https',
+      deviceId: item.deviceId || '',
+      fingerprint: item.fingerprint || '',
+      hostName: (probe && probe.hostName) || '',
+      hwidMatched: hitUrls.has(item.url)
+    };
+  });
+
+  let chosen = hits.length ? hits[0] : null;
+  if (chosen) {
+    out.matchedBy = 'hwid';
+  } else {
+    /* 硬件判据失效（UUID 读不到 / FN 通道不可达）：退回唯一设备判据 */
+    if (unique.length > 1) {
+      out.reason = 'ambiguous';
+      return out;
+    }
+    chosen = unique[0];
+    out.matchedBy = 'unique';
   }
   out.ok = true;
   out.reason = 'auto';
-  out.lanUrl = unique[0].url;
-  out.fingerprint = unique[0].fingerprint || '';
-  out.deviceId = unique[0].deviceId || '';
-  out.deviceSign = unique[0].deviceSign || '';
+  out.lanUrl = chosen.url;
+  out.fingerprint = chosen.fingerprint || '';
+  out.deviceId = chosen.deviceId || '';
+  out.deviceSign = chosen.deviceSign || '';
+  out.hostName = (matched.probes.get(chosen.url) || {}).hostName || '';
   return out;
 }
 

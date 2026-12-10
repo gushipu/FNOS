@@ -398,23 +398,35 @@ const AUTO_BIND_COOLDOWN = 5 * 60 * 1000;
 let autoBindBusy = null;
 let autoBindAt = 0;
 
-async function applyAutoBind(server, probe, rebind) {
+async function applyAutoBind(server, probe, rebind, options) {
+  const opts = options || {};
   /* 自动改绑只允许在同一台设备上发生：bindLan 的归属守卫会再校验一次锚点，
-     对不上就按身份不符处理，绝不把绑定改写成语义上的「另一台机器」 */
-  const bound = await bindLan(server, probe.lanUrl, { replace: false });
+     对不上就按身份不符处理，绝不把绑定改写成语义上的「另一台机器」。
+     3.6.0：硬件 UUID 判据成立时（opts.hwid），说明候选与 FN 通道是同一台物理机，
+     此时允许替换旧锚点（换 IP / 重装系统换证场景），confirm 也一并带上。 */
+  const bound = await bindLan(server, probe.lanUrl, {
+    replace: opts.replace === true,
+    confirm: opts.confirm === true || opts.hwid === true
+  });
   if (!bound || bound.ok === false) {
-    const reason = (bound && bound.reason === 'device-mismatch') ? 'identity-mismatch' : ((bound && bound.error) || 'bind-failed');
+    let reason = (bound && bound.error) || 'bind-failed';
+    if (bound && bound.reason === 'device-mismatch') reason = 'identity-mismatch';
+    else if (bound && bound.reason === 'needs-confirm') reason = 'needs-confirm';
     return { ok: false, reason, candidates: probe.candidates, detail: probe.detail || [] };
   }
   const updated = unpackServer(bound);
   broadcast('server:list-changed', store.listServers());
   const lanUrl = (updated && updated.lanUrl) || probe.lanUrl;
-  log.info(`${rebind ? '内网地址已变更并自动改绑' : '自动绑定内网地址'}：${lanUrl}`);
+  const via = opts.hwid ? '硬件身份一致，已自动确认归属' : '自动绑定内网地址';
+  log.info(`${rebind ? '内网地址已变更并自动改绑' : via}：${lanUrl}`);
   return {
     ok: true,
     bound: true,
     auto: true,
     rebind: !!rebind,
+    hwid: opts.hwid === true,
+    matchedBy: probe.matchedBy || '',
+    hostName: probe.hostName || '',
     lanUrl,
     lanFingerprint: (updated && updated.lanFingerprint) || probe.fingerprint || '',
     lanDeviceId: (updated && updated.lanDeviceId) || probe.deviceId || '',
@@ -443,9 +455,12 @@ async function autoBindRun(input) {
       ? Boolean(probeDevice) && probeDevice === expectedDevice
       : Boolean(expectedFingerprint) && probeFingerprint === expectedFingerprint;
     if (!sameDevice) {
+      /* 3.6.0：旧地址失效、新地址证书标识也变了（重装系统 / 换证书）时，
+         只有硬件 UUID 与 FN 通道一致才允许改绑——证明是同一台物理机的新入口 */
+      if (probe.matchedBy === 'hwid') return applyAutoBind(server, probe, true, { hwid: true, replace: true });
       return { ok: false, reason: 'identity-mismatch', candidates: probe.candidates, detail: probe.detail || [] };
     }
-    return applyAutoBind(server, probe, true);
+    return applyAutoBind(server, probe, true, probe.matchedBy === 'hwid' ? { hwid: true } : {});
   }
   /* 3.5.3：未绑定内网地址时一律不写身份锚点。
      「本网段只有一台飞牛」只说明局域网上跑着一台飞牛，完全不说明它属于这个 FN ID：
@@ -460,6 +475,11 @@ async function autoBindRun(input) {
       list: probe.list,
       detail: probe.detail || []
     };
+  }
+  /* 3.6.0：硬件 UUID 与 FN 通道一致时，归属已经可以确定，不必再让用户点确认。
+     判据不成立（UUID 读不到、FN 通道不可达、候选都没取到 UUID）时照旧回退人工确认。 */
+  if (probe.matchedBy === 'hwid') {
+    return applyAutoBind(server, probe, false, { hwid: true });
   }
   return {
     ok: false,
@@ -609,8 +629,11 @@ function register() {
     platform: process.platform
   }));
 
-  ipcMain.handle('app:open-settings', () => {
-    windows.createSettings(windows.getMain());
+  /* 设置窗口支持带面板定位：传 { panel, check } 时直接跳转到对应面板，
+     check 为真则在该面板内立即执行一次检查（例如「关于 → 检查更新」） */
+  ipcMain.handle('app:open-settings', (event, payload) => {
+    const input = payload || {};
+    windows.createSettings(windows.getMain(), input.panel || '', input.check === true);
     return { ok: true };
   });
 
@@ -809,7 +832,8 @@ function register() {
           return { ok: false, error: err.message };
         }
       case 'check-update':
-        windows.createSettings(windows.getMain(), 'about', true);
+        /* 检查更新进独立更新界面：与标签栏菜单保持同一入口，不再绕到设置页 */
+        windows.createUpdate(windows.getMain());
         return { ok: true };
       case 'quit':
         windows.markQuitting();

@@ -216,7 +216,6 @@ function openServerMenu() {
   }));
   if (items.length) items.push({ separator: true });
   items.push({ label: '添加设备地址…', action: () => window.fnos.app.openConnect() });
-  items.push({ label: '打开设置…', action: () => window.fnos.app.openSettings() });
   openMenu(items, dom.btnServer);
 }
 
@@ -226,11 +225,12 @@ async function clearCache() {
   else toast('缓存清除失败', { type: 'error' });
 }
 
-/* 更新入口统一收敛到「设置 - 关于」的更新界面，检查与下载都在设置页内完成 */
+/* 检查更新直接打开独立的更新界面：该窗口打开即自动执行一次检查，
+   不再借道设置页（设置页不一定会跳到「关于」面板，用户会误以为没反应） */
 async function checkUpdate() {
   closeMenu();
   toast('正在打开更新界面…', { duration: 1600 });
-  await window.fnos.app.openSettings({ panel: 'about', check: true });
+  await window.fnos.app.openUpdate();
 }
 
 /* ---------------------------- 标签 ---------------------------- */

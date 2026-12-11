@@ -23,17 +23,30 @@ function downloadDir() {
   return app.getPath('downloads');
 }
 
-function uniquePath(dir, filename) {
+/* 3.6.2 P3-3：唯一化不能只看磁盘。两个下载同时开始时，后者要写的文件还没落盘，
+   existsSync 判不出来，于是拿到同一个名字，先完成的会被后完成的覆盖。
+   isTaken 用于把「尚未落盘、但已被其它任务占用」的路径也算作占用。 */
+function uniquePath(dir, filename, isTaken) {
   const base = String(filename || 'download').replace(/[\\/:*?"<>|]/g, '_');
   const ext = path.extname(base);
   const stem = path.basename(base, ext);
+  const taken = typeof isTaken === 'function' ? isTaken : () => false;
   let candidate = path.join(dir, base);
   let index = 1;
-  while (fs.existsSync(candidate)) {
+  while (fs.existsSync(candidate) || taken(candidate)) {
     candidate = path.join(dir, `${stem} (${index})${ext}`);
     index += 1;
+    if (index > 9999) break;
   }
   return candidate;
+}
+
+/* 活跃任务已占用的保存路径（含 .part 占位） */
+function activeSavePath(p) {
+  for (const item of items.values()) {
+    if (item.savePath === p || item.partPath === p) return true;
+  }
+  return false;
 }
 
 function serialize(item) {
@@ -113,8 +126,8 @@ function attach(ses) {
         log.warn('设置保存框默认路径失败', err && err.message);
       }
     } else {
-      savePath = uniquePath(dir, filename);
-      partPath = uniquePath(dir, path.basename(savePath) + '.part');
+      savePath = uniquePath(dir, filename, activeSavePath);
+      partPath = uniquePath(dir, path.basename(savePath) + '.part', activeSavePath);
     }
     /* 以 .part 占位：让未完成文件可续传；同名 .part 一律另取唯一名，绝不追加复用 */
     if (usePart) {
@@ -130,6 +143,9 @@ function attach(ses) {
       } catch (err) {
         log.warn('下载占位失败，回退默认保存', err && err.message);
         partPath = '';
+        /* 3.6.2 P3-3：占位失败通常意味着同名 .part 已被另一个任务占住，
+           沿用此前算好的 savePath 就会写到那份正在下载的文件上，必须重新取唯一名 */
+        try { savePath = uniquePath(dir, filename, activeSavePath); } catch (e1) { /* ignore */ }
         try { item.setSavePath(savePath); } catch (e2) { /* ignore */ }
       }
     }

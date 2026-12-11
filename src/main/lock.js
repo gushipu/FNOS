@@ -10,6 +10,29 @@ let locked = false;
 let hooks = { hideAll: null, showAll: null, broadcast: null, isHidden: false };
 let idleTimer = null;
 let lastActivityLock = 0;
+/* 3.6.2 P3-6：解锁失败必须退避。此前密码可以无限次尝试，本机脚本可对 6 位口令做穷举 */
+let failCount = 0;
+let failBlockUntil = 0;
+
+function throttleError() {
+  const now = Date.now();
+  if (now >= failBlockUntil) return '';
+  return `密码错误次数过多，请 ${Math.ceil((failBlockUntil - now) / 1000)} 秒后再试`;
+}
+
+function registerFailure() {
+  failCount += 1;
+  if (failCount >= 5) {
+    const seconds = Math.min(300, 5 * Math.pow(2, failCount - 5));
+    failBlockUntil = Date.now() + seconds * 1000;
+    log.warn('解锁失败次数过多，已临时限制尝试', failCount, seconds);
+  }
+}
+
+function resetFailures() {
+  failCount = 0;
+  failBlockUntil = 0;
+}
 
 function setHooks(next) {
   hooks = Object.assign({}, hooks, next || {});
@@ -38,9 +61,23 @@ function notifyRenderer() {
   }
 }
 
+/* 3.6.2 P3-6：4 位纯数字在几分钟内即可穷举。提高下限并挡掉最常见弱口令，
+   同时给出具体原因，避免用户以为程序出错 */
+function passwordProblem(pass) {
+  const raw = String(pass || '');
+  if (raw.length < 6) return '密码至少 6 位';
+  if (/^\d+$/.test(raw)) return '密码不能是纯数字';
+  const weak = ['123456', '12345678', '654321', '000000', '111111', '888888', '666666',
+    '123123', '520520', 'abc123', 'abcdef', 'qwerty', 'password', 'admin123', 'fnos123'];
+  if (weak.indexOf(raw.toLowerCase()) >= 0) return '密码过于简单，请更换';
+  if (/^(.)\1+$/.test(raw)) return '密码不能是同一字符重复';
+  return '';
+}
+
 function setPassword(password) {
   const pass = String(password || '');
-  if (pass.length < 4) return { ok: false, error: '密码至少 4 位' };
+  const problem = passwordProblem(pass);
+  if (problem) return { ok: false, error: problem };
   const record = secure.hashPassword(pass);
   if (!record) return { ok: false, error: '密码不能为空' };
   store.patchSettings({ lockPassword: record, lockEnabled: true });
@@ -52,15 +89,24 @@ function setPassword(password) {
 function changePassword(oldPassword, newPassword) {
   const cfg = store.getSettings();
   if (!cfg.lockPassword) return setPassword(newPassword);
-  if (!secure.verifyPassword(oldPassword, cfg.lockPassword)) return { ok: false, error: '原密码不正确' };
+  if (!secure.verifyPassword(oldPassword, cfg.lockPassword)) {
+    registerFailure();
+    return { ok: false, error: throttleError() || '原密码不正确' };
+  }
   return setPassword(newPassword);
 }
 
 function clearPassword(password) {
+  /* 清除密码等同于解锁，必须同样受退避约束，否则可以绕过限制直接抹掉口令 */
+  const blocked = throttleError();
+  if (blocked) return { ok: false, error: blocked };
   const cfg = store.getSettings();
   if (cfg.lockPassword && !secure.verifyPassword(password, cfg.lockPassword)) {
-    return { ok: false, error: '密码不正确' };
+    registerFailure();
+    const limited = throttleError();
+    return { ok: false, error: limited || '密码不正确' };
   }
+  resetFailures();
   store.patchSettings({ lockPassword: null, lockEnabled: false, lockOnStart: false });
   locked = false;
   broadcast();
@@ -84,9 +130,17 @@ function enable(options) {
 }
 
 function verify(password) {
+  const blocked = throttleError();
+  if (blocked) return { ok: false, error: blocked };
   const cfg = store.getSettings();
   const ok = secure.verifyPassword(password, cfg.lockPassword);
-  if (!ok) log.warn('解锁失败：密码错误');
+  if (!ok) {
+    registerFailure();
+    log.warn('解锁失败：密码错误');
+    const limited = throttleError();
+    return limited ? { ok: false, error: limited } : { ok };
+  }
+  resetFailures();
   return { ok };
 }
 
@@ -107,9 +161,14 @@ function unlock(password) {
     broadcast();
     return { ok: true, locked: false };
   }
+  const blocked = throttleError();
+  if (blocked) return { ok: false, error: blocked };
   if (!secure.verifyPassword(password, store.getSettings().lockPassword)) {
-    return { ok: false, error: '密码不正确' };
+    registerFailure();
+    const limited = throttleError();
+    return { ok: false, error: limited || '密码不正确' };
   }
+  resetFailures();
   locked = false;
   lastActivityLock = Date.now();
   log.info('已解锁');

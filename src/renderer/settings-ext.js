@@ -250,7 +250,7 @@ async function renderSecurity() {
   oldPass.placeholder = '原密码（首次设置可留空）';
   const newPass = el('input', 'ext-input');
   newPass.type = 'password';
-  newPass.placeholder = '新密码（至少 4 位）';
+  newPass.placeholder = '新密码（至少 6 位，非纯数字）';
   const confirmPass = el('input', 'ext-input');
   confirmPass.type = 'password';
   confirmPass.placeholder = '确认新密码';
@@ -260,8 +260,8 @@ async function renderSecurity() {
   passBox.appendChild(newPass);
   passBox.appendChild(confirmPass);
   passBox.appendChild(makeButton('保存密码', async () => {
-    if (newPass.value.length < 4) {
-      flash(passState, '密码至少 4 位', 'warn');
+    if (newPass.value.length < 6) {
+      flash(passState, '密码至少 6 位，且不能是纯数字', 'warn');
       return;
     }
     if (newPass.value !== confirmPass.value) {

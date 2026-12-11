@@ -27,6 +27,75 @@ const logger = require('./logger');
 
 const log = logger.create('ipc');
 
+/* 3.6.2 P3-1：统一 IPC 来源校验。
+   远程页面（webview 里的 NAS 页面）与本地界面共用同一套通道，此前没有任何一处校验来源，
+   远程页面一旦被注入，写盘、起进程、读凭据、开安装包这些能力就全部可达。
+   逐个通道手写校验既容易漏、又会随新增通道失效，这里在注册层统一拦截：
+   本地打包页面（file://）放行；webview 只放行它自己该用的 guest:* 与 vault:active。 */
+const GUEST_SHARED_CHANNELS = new Set(['vault:active']);
+
+function senderUrlOf(event) {
+  try {
+    const frame = event && event.senderFrame;
+    if (frame && frame.url) return String(frame.url);
+  } catch (err) { /* ignore */ }
+  try {
+    const wc = event && event.sender;
+    if (wc && typeof wc.getURL === 'function' && !(wc.isDestroyed && wc.isDestroyed())) {
+      return String(wc.getURL() || '');
+    }
+  } catch (err) { /* ignore */ }
+  return '';
+}
+
+function isTrustedIpcSender(channel, event) {
+  const url = senderUrlOf(event);
+  if (!url) return false;
+  if (url.indexOf('file://') === 0) return true;
+  if (!/^https?:\/\//i.test(url)) return false;
+  const name = String(channel || '');
+  return name.indexOf('guest:') === 0 || GUEST_SHARED_CHANNELS.has(name);
+}
+
+let ipcGuardsInstalled = false;
+
+function installIpcGuards() {
+  if (ipcGuardsInstalled) return;
+  ipcGuardsInstalled = true;
+  const rawHandle = ipcMain.handle.bind(ipcMain);
+  const rawOn = ipcMain.on.bind(ipcMain);
+  ipcMain.handle = (channel, listener) => rawHandle(channel, function guardedHandle(event) {
+    if (!isTrustedIpcSender(channel, event)) {
+      log.warn('拒绝不可信来源的 IPC 调用', { channel, url: senderUrlOf(event) });
+      return { ok: false, error: '来源校验未通过' };
+    }
+    return listener.apply(this, arguments);
+  });
+  ipcMain.on = (channel, listener) => rawOn(channel, function guardedOn(event) {
+    if (!isTrustedIpcSender(channel, event)) {
+      log.warn('丢弃不可信来源的 IPC 消息', { channel, url: senderUrlOf(event) });
+      return;
+    }
+    listener.apply(this, arguments);
+  });
+}
+
+/* 3.6.2 P3-2：外链白名单，只对官方与已知来源自动放行 */
+const EXTERNAL_HOST_ALLOW = [
+  'github.com', 'githubusercontent.com', 'githubassets.com', 'github.io',
+  'fnos.net', 'fnnas.com', 'fnnas.net',
+  'bilibili.com', 'b23.tv', 'assrt.net'
+];
+
+function isTrustedExternalHost(host) {
+  const name = String(host || '').toLowerCase();
+  if (!name) return false;
+  for (const base of EXTERNAL_HOST_ALLOW) {
+    if (name === base || name.slice(-(base.length + 1)) === '.' + base) return true;
+  }
+  return false;
+}
+
 /* settings:patch 只接受已知设置项：渲染层若传入任意键，会顺着深合并写进配置文件，
    既可能污染其它模块的状态，也能绕过密码/路径这类专用流程。 */
 const SETTINGS_PATCH_KEYS = new Set([
@@ -201,7 +270,14 @@ async function ownerHwid(server) {
     error: String((res && res.error) || '')
   };
   /* 只缓存成功结果：FN 通道偶发不可达不能被固化成长期结论 */
-  if (out.ok) ownerUuidCache.set(url, out);
+  if (out.ok) {
+    /* 3.6.2：缓存必须封顶。切换设备、地址变化都会产生新 key，只增不删会持续占内存 */
+    if (ownerUuidCache.size >= 200 && !ownerUuidCache.has(url)) {
+      const oldest = ownerUuidCache.keys().next();
+      if (!oldest.done) ownerUuidCache.delete(oldest.value);
+    }
+    ownerUuidCache.set(url, out);
+  }
   return out;
 }
 
@@ -631,6 +707,8 @@ function autoBindOnce(payload) {
 }
 
 function register() {
+  /* 必须先装守卫：后面所有 ipcMain.handle / on 都要经过它 */
+  installIpcGuards();
   /* 回灌上次记住的「容器子域名 -> 内网端口」，端口发现靠页面标题匹配，
      标题拿不到时容易白扫一轮再回退 FN Connect，有历史映射就能直接复用。 */
   try {
@@ -790,9 +868,34 @@ function register() {
     return { ok: true };
   });
 
-  ipcMain.handle('app:open-external', (event, url) => {
-    if (!/^https?:\/\//i.test(String(url || ''))) return { ok: false };
-    return shell.openExternal(url).then(() => ({ ok: true })).catch((err) => ({ ok: false, error: err.message }));
+  /* 3.6.2 P3-2：此前只校验 http(s)，等于渲染层给出任何链接都能直接丢给系统浏览器。
+     官方来源直接放行；其它域名先让用户确认，避免界面被注入后静默拉起钓鱼页 */
+  ipcMain.handle('app:open-external', async (event, url) => {
+    const target = String(url || '').trim();
+    if (!/^https?:\/\//i.test(target)) return { ok: false };
+    let host = '';
+    try {
+      host = new URL(target).hostname || '';
+    } catch (err) {
+      return { ok: false, error: '地址无效' };
+    }
+    if (!isTrustedExternalHost(host)) {
+      const parent = BrowserWindow.fromWebContents(event.sender) || windows.getMain();
+      const options = {
+        type: 'question',
+        buttons: ['在浏览器中打开', '取消'],
+        defaultId: 1,
+        cancelId: 1,
+        title: '打开外部链接',
+        message: '即将用系统浏览器打开一个外部链接',
+        detail: target
+      };
+      const answer = parent
+        ? await dialog.showMessageBox(parent, options).catch(() => null)
+        : await dialog.showMessageBox(options).catch(() => null);
+      if (!answer || answer.response !== 0) return { ok: false, error: '已取消' };
+    }
+    return shell.openExternal(target).then(() => ({ ok: true })).catch((err) => ({ ok: false, error: err.message }));
   });
 
   /* P2-3 打开本地路径的闸门：只放行已存在的本地绝对路径，并拒绝可执行与脚本类文件，

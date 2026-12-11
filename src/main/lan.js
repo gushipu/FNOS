@@ -281,7 +281,9 @@ function looksLikeFnas(url) {
   }
   const client = parsed.protocol === 'https:' ? https : http;
   const done = (verified) => {
-    pageCache.set(url, { verified, at: Date.now() });
+    /* 3.6.2：探测缓存的 key 是完整 URL，多设备多端口会持续增长，封顶后清空重学 */
+  if (pageCache.size >= 300) pageCache.clear();
+  pageCache.set(url, { verified, at: Date.now() });
     return verified;
   };
   return new Promise((resolve) => {

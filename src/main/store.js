@@ -102,6 +102,8 @@ const DEFAULTS = {
 let state = JSON.parse(JSON.stringify(DEFAULTS));
 let configFile = '';
 let vault = {};
+/* 3.6.2 P2-2：密文存在但本次解不开时置位，此时禁止用内存里的空 vault 覆盖磁盘密文 */
+let vaultBlocked = false;
 
 function deepCopy(value) {
   return value === null || typeof value !== 'object' ? value : JSON.parse(JSON.stringify(value));
@@ -138,6 +140,7 @@ function init() {
       const backup = configFile + '.bad-' + stamp;
       fs.copyFileSync(configFile, backup);
       log.error('损坏的配置文件已备份，可在核对后人工恢复', backup);
+      pruneBadBackups();
     } catch (e2) {
       log.error('损坏配置备份失败', e2 && e2.message);
     }
@@ -150,16 +153,44 @@ function init() {
   if (!Array.isArray(state.live.favorites)) state.live.favorites = [];
   if (!state.containerMap || typeof state.containerMap !== 'object' || Array.isArray(state.containerMap)) state.containerMap = {};
   if (!state.portTables || typeof state.portTables !== 'object' || Array.isArray(state.portTables)) state.portTables = {};
-  vault = secure.readBlob(state.vault);
-  if (!secure.canEncrypt()) log.warn('系统安全存储不可用，凭据将以明文形式保存在本地配置中');
+  /* 3.6.2 P2-2：解不开原密文时进入保护状态，本次运行不再回写 vault 字段。
+     此前这里读成空对象，随后任意一次 persist() 都会把完整凭据库覆盖成空 */
+  const vaultInfo = secure.readBlobEx(state.vault);
+  vault = vaultInfo.data;
+  vaultBlocked = !vaultInfo.ok;
+  if (vaultBlocked) {
+    log.error('凭据库本次无法解密，已进入保护状态，原密文保持不变', vaultInfo.reason);
+  } else if (!secure.canEncrypt()) {
+    log.warn('系统安全存储不可用，凭据将以明文形式保存在本地配置中');
+  }
   return state;
+}
+
+/* 3.6.2 P3-4：一份持续损坏的配置会在每次启动时新增一份备份，userData 会无限膨胀。
+   只保留最近 3 份，够核对即可。 */
+function pruneBadBackups() {
+  const KEEP = 3;
+  try {
+    const dir = path.dirname(configFile);
+    const prefix = path.basename(configFile) + '.bad-';
+    const rows = fs.readdirSync(dir)
+      .filter((name) => name.indexOf(prefix) === 0)
+      .map((name) => ({ name, at: fs.statSync(path.join(dir, name)).mtimeMs }))
+      .sort((a, b) => b.at - a.at);
+    for (const row of rows.slice(KEEP)) {
+      try { fs.unlinkSync(path.join(dir, row.name)); } catch (err) { /* ignore */ }
+    }
+  } catch (err) {
+    log.warn('清理历史损坏配置备份失败', err && err.message);
+  }
 }
 
 function writeNow() {
   if (!configFile) return;
   const tmp = configFile + '.tmp';
   try {
-    state.vault = secure.writeBlob(vault);
+    /* 保护状态下原密文字段整段保留：内存 vault 此刻是空的，写回去等于清库 */
+    if (!vaultBlocked) state.vault = secure.writeBlob(vault);
     fs.writeFileSync(tmp, JSON.stringify(state, null, 2), 'utf8');
     fs.renameSync(tmp, configFile);
   } catch (err) {
@@ -342,12 +373,16 @@ function activeServer() {
 /* ---------- 凭据保险箱（safeStorage 加密） ---------- */
 
 function vaultGet(id) {
+  /* 安全存储可能稍后才可用（系统钥匙串解锁、桌面会话就绪），读的时候顺带重试一次 */
+  refreshVault();
   const row = vault[id];
   if (!row || typeof row !== 'object') return { username: '', password: '' };
   return { username: String(row.username || ''), password: String(row.password || '') };
 }
 
 function vaultSet(id, data) {
+  /* 保护状态下写入会被丢弃，必须显式报错，不能让用户以为已经保存 */
+  if (vaultBlocked) throw new Error('系统安全存储暂不可用，凭据已受保护，本次修改未保存，请重启应用后重试');
   if (!id) return { ok: false, error: '缺少服务器标识' };
   const username = String((data && data.username) || '');
   const password = String((data && data.password) || '');
@@ -361,6 +396,7 @@ function vaultSet(id, data) {
 }
 
 function vaultClear(id) {
+  if (vaultBlocked) throw new Error('系统安全存储暂不可用，凭据已受保护，本次修改未保存，请重启应用后重试');
   if (!id) {
     vault = {};
   } else {
@@ -370,8 +406,23 @@ function vaultClear(id) {
   return { ok: true };
 }
 
+/* 安全存储恢复可读后解除保护并回填内存，避免整次运行都停在只读状态 */
+function refreshVault() {
+  if (!vaultBlocked) return false;
+  const info = secure.readBlobEx(state.vault);
+  if (!info.ok) return false;
+  vault = info.data;
+  vaultBlocked = false;
+  log.info('凭据库已恢复可读，解除保护状态');
+  return true;
+}
+
+function isVaultBlocked() {
+  return vaultBlocked;
+}
+
 function vaultStatus() {
-  return { supported: secure.canEncrypt(), count: Object.keys(vault).length };
+  return { supported: secure.canEncrypt(), count: Object.keys(vault).length, blocked: vaultBlocked };
 }
 
 /* ---------- 会话 / 窗口 ---------- */
@@ -498,7 +549,7 @@ module.exports = {
   normalizeUrl, parseTarget: addr.parseTarget, resolveServerInput: addr.resolveServerInput,
   listServers, findServer, partitionOf,
   addServer, updateServer, removeServer, setActiveServer, activeServer,
-  vaultGet, vaultSet, vaultClear, vaultStatus,
+  vaultGet, vaultSet, vaultClear, vaultStatus, refreshVault, isVaultBlocked,
   saveSessionTabs, readSessionTabs, saveWindowState,
   saveDownloads, readDownloads, readLive, saveLive,
   readContainerMap, saveContainerMap, readPortTables, savePortTables,

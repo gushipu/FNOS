@@ -161,6 +161,8 @@ function restoreDesktop(contents, info) {
   const id = contents.id;
   const prev = lastRestore.get(id);
   if (key && prev && key === prev.key && now - prev.at < 5000) {
+    /* 3.6.2：学习型判定缓存，只用于加速，到上限直接清空重学，避免长期累积 */
+    if (learnedDesktop.size >= 500) learnedDesktop.clear();
     learnedDesktop.add(key);
     return;
   }

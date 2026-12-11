@@ -487,9 +487,17 @@ async function downloadAsset(assetUrl, filename, expectedDigest) {
         log.error('安装包写入失败', { file, error: err && err.message });
         finish({ ok: false, error: `安装包写入失败：${(err && err.message) || '未知错误'}` });
       });
+      /* 3.6.2 P3-5：写流有背压。此前只按到达顺序写、不看返回值，
+         磁盘一慢（机械盘、杀软扫描、写入目录在同步盘上）响应块就会堆在内存里，
+         安装包越大峰值越高。这里在缓冲满时暂停响应，等 drain 再续。 */
       response.on('data', (chunk) => {
         received += chunk.length;
-        stream.write(chunk);
+        if (!stream.write(chunk)) {
+          try { response.pause(); } catch (err) { /* ignore */ }
+          stream.once('drain', () => {
+            try { response.resume(); } catch (err) { /* ignore */ }
+          });
+        }
         broadcast('update:progress', {
           received, total,
           percent: total ? Math.round(received / total * 1000) / 10 : 0
@@ -506,12 +514,22 @@ async function downloadAsset(assetUrl, filename, expectedDigest) {
           }
           /* P2-7 有官方摘要就必须逐字节吻合；不一致说明包被替换或损坏，删掉重下 */
           let actualDigest = '';
+          let digestError = '';
           try {
             actualDigest = await sha256File(file);
           } catch (err) {
-            log.warn('安装包哈希计算失败', err && err.message);
+            digestError = (err && err.message) || '未知错误';
+            log.warn('安装包哈希计算失败', digestError);
           }
-          if (expectDigest && actualDigest && actualDigest !== expectDigest) {
+          /* 3.6.2 P2-1：官方给了摘要却算不出实际摘要时必须判失败。
+             此前 actualDigest 为空会直接跳过比对，包被替换、被写坏也照样交给安装程序 */
+          if (expectDigest && !actualDigest) {
+            try { fs.unlinkSync(file); } catch (err) { /* ignore */ }
+            log.error('安装包摘要无法计算，已终止安装', { file, digestError });
+            finish({ ok: false, error: `安装包校验失败（无法计算摘要：${digestError}），已删除，请重试` });
+            return;
+          }
+          if (expectDigest && actualDigest !== expectDigest) {
             try { fs.unlinkSync(file); } catch (err) { /* ignore */ }
             log.error('安装包摘要不匹配', { file, expectDigest, actualDigest });
             finish({ ok: false, error: '安装包校验失败（摘要与官方发布不一致），已删除，请重试' });

@@ -188,7 +188,8 @@ function parseTarget(input) {
   if (isFnConnectHost(parsed.hostname)) {
     const fnTarget = buildFnHostTarget(parsed.hostname, readExplicitPort(value));
     if (fnTarget) {
-      const fnPath = parsed.pathname + parsed.search;
+      /* 3.7.0 BUG-IPC-15：hash 也要带上，否则深链（#/xxx）在归一化后失效 */
+      const fnPath = parsed.pathname + parsed.search + parsed.hash;
       if (fnPath && fnPath !== '/') {
         fnTarget.url = trimTrailingSlash(fnTarget.url + fnPath);
         fnTarget.bare = fnTarget.url;
@@ -211,9 +212,16 @@ function parseTarget(input) {
     defaultPort = true;
   }
 
-  const path = parsed.pathname + parsed.search;
+  /* 3.7.0 BUG-IPC-15：path 必须带上 hash，深链（#/app/xxx）不能被吞掉 */
+  const path = parsed.pathname + parsed.search + parsed.hash;
   const hostPort = port ? parsed.hostname + ':' + port : parsed.hostname;
-  const url = trimTrailingSlash(parsed.protocol + '//' + hostPort + path);
+  /* 3.7.0 BUG-IPC-15：保留 userinfo（http://user:pass@host 这类带认证地址），
+     原实现只拼 hostname+port，用户名密码被静默丢弃，带认证的反代直接 401。 */
+  const authPrefix = parsed.username
+    ? parsed.username + (parsed.password ? ':' + parsed.password : '') + '@'
+    : '';
+  const url = trimTrailingSlash(parsed.protocol + '//' + authPrefix + hostPort + path);
+  /* bare 用于展示与"同一设备"比较，仍不带凭据，避免口令进入日志与界面 */
   const bare = trimTrailingSlash(parsed.protocol + '//' + parsed.host + path);
 
   return {

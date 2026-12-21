@@ -64,6 +64,9 @@ function serialize(item) {
     percent: Math.round(percent * 10) / 10,
     state: item.state,
     speed: item.speed || 0,
+    /* 3.7.0 BUG-STO-14：partition 必须随记录一起持久化，否则重启后 retry() 一律退回
+       默认会话，用独立会话（登录态）下载的资源重试必然 401 */
+    partition: item.partition || '',
     startedAt: item.startedAt,
     updatedAt: item.updatedAt || Date.now()
   };
@@ -108,6 +111,11 @@ function send(contents, payload) {
 function attach(ses) {
   if (!ses || ses.__fnosDownloadHooked) return;
   ses.__fnosDownloadHooked = true;
+  /* 3.7.0 BUG-STO-14：记录这次下载来自哪个会话，重试时才能回到同一登录态 */
+  let partition = '';
+  try {
+    partition = String(ses.getPartition ? ses.getPartition() : '') || '';
+  } catch (err) { partition = ''; }
   ses.on('will-download', (event, item, contents) => {
     const settings = store.getSettings();
     const filename = item.getFilename();
@@ -182,6 +190,7 @@ function attach(ses) {
       receivedBytes: 0,
       state: 'progressing',
       speed: 0,
+      partition,
       startedAt: Date.now(),
       updatedAt: Date.now(),
       item
@@ -235,15 +244,29 @@ function attach(ses) {
         try {
           if (record.partPath && fs.existsSync(record.partPath)) {
             let target = record.savePath;
-            if (fs.existsSync(target)) target = uniquePath(path.dirname(target), path.basename(target));
+            /* 3.7.0 BUG-STO-15：重命名前必须把其它活跃任务占用的路径也算进去，
+               否则两个同名并发任务会挑到同一个目标，后者直接覆盖前者 */
+            if (fs.existsSync(target)) target = uniquePath(path.dirname(target), path.basename(target), activeSavePath);
             fs.renameSync(record.partPath, target);
             record.savePath = target;
           }
         } catch (err) {
-          log.warn('落盘重命名失败', err && err.message);
+          /* 3.7.0 BUG-STO-11：改名失败说明文件还没落到正式路径上，此时绝不能报"下载完成"，
+             更不能把 .part 删掉，否则用户既看不到成品又被清掉了唯一的数据副本 */
+          log.error('落盘重命名失败，保留 .part 待重试', err && err.message);
+          record.state = 'error';
+          record.error = '文件保存失败：' + ((err && err.message) || '无法重命名临时文件');
         }
       } else if (record.state === 'cancelled') {
         try { if (fs.existsSync(record.partPath)) fs.unlinkSync(record.partPath); } catch (err) { /* ignore */ }
+      } else if (record.state === 'interrupted') {
+        /* 3.7.0 BUG-STO-13：中断的 0 字节占位没有任何续传价值，留在下载目录只会变成垃圾；
+           有内容的 .part 则保留，交给 retry() 复用或由 sweepOrphanParts() 定期回收 */
+        try {
+          if (record.partPath && fs.existsSync(record.partPath) && fs.statSync(record.partPath).size === 0) {
+            fs.unlinkSync(record.partPath);
+          }
+        } catch (err) { /* ignore */ }
       }
       log.info('下载结束', { file: filename, state: record.state, savePath: record.savePath });
       send(contents, { id: record.id, state: record.state, savePath: record.savePath, filename });
@@ -267,6 +290,10 @@ function attachAll() {
   } catch (err) {
     log.error('挂载默认会话下载监听失败', err && err.message);
   }
+  /* 3.7.0 BUG-STO-13：启动后回收上次异常退出遗留的 .part */
+  try {
+    sweepOrphanParts();
+  } catch (err) { /* ignore */ }
 }
 
 function control(id, action) {
@@ -360,11 +387,50 @@ function retry(id) {
     if (row.partition) { try { ses = session.fromPartition(row.partition); } catch (err) { ses = null; } }
     /* 重试前先回收上一轮的 .part 占位，否则每重试一次就多堆积一个 xxx.part (n) */
     cleanupPart(row.partPath);
+    /* 3.7.0 BUG-STO-12：重试会产生一条新记录，旧记录不删就会在列表里留下
+       同一地址的多行失败历史，越试越多 */
+    store.saveDownloads(store.readDownloads().filter((item) => !item || item.id !== key));
     (ses || session.defaultSession).downloadURL(row.url);
     return { ok: true };
   } catch (err) {
     return { ok: false, error: (err && err.message) || '重新下载失败' };
   }
+}
+
+/* 3.7.0 BUG-STO-13：进程崩溃/断电时不会走 done 分支，.part 会永远留在下载目录。
+   启动时回收「无活跃任务引用、且已过期」的占位文件 */
+const ORPHAN_PART_MAX_AGE = 7 * 24 * 3600 * 1000;
+
+function sweepOrphanParts() {
+  let removed = 0;
+  try {
+    const dir = downloadDir();
+    if (!dir || !fs.existsSync(dir)) return 0;
+    const referenced = new Set();
+    for (const record of items.values()) {
+      if (record.partPath) referenced.add(path.resolve(record.partPath));
+    }
+    for (const row of store.readDownloads()) {
+      if (row && row.partPath && row.state !== 'completed' && row.state !== 'cancelled') {
+        referenced.add(path.resolve(row.partPath));
+      }
+    }
+    const cutoff = Date.now() - ORPHAN_PART_MAX_AGE;
+    for (const name of fs.readdirSync(dir)) {
+      if (!/\.part(\s*\(\d+\))?$/i.test(name)) continue;
+      const file = path.join(dir, name);
+      if (referenced.has(path.resolve(file))) continue;
+      try {
+        if (fs.statSync(file).mtimeMs > cutoff) continue;
+        fs.unlinkSync(file);
+        removed += 1;
+      } catch (err) { /* 单个文件失败不影响整体回收 */ }
+    }
+    if (removed) log.info('已回收过期的下载占位文件', removed);
+  } catch (err) {
+    log.warn('回收下载占位文件失败', err && err.message);
+  }
+  return removed;
 }
 
 function remove(id) {
@@ -406,5 +472,6 @@ function stats() {
 
 module.exports = {
   downloadDir, uniquePath, attach, attachAll, list, control, pauseAll,
-  openFile, showInFolder, retry, remove, clearCompleted, stats, broadcast
+  openFile, showInFolder, retry, remove, clearCompleted, stats, broadcast,
+  sweepOrphanParts
 };

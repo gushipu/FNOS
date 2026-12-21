@@ -45,6 +45,20 @@ function safeName(name) {
   return (value || 'FNOS 应用').slice(0, 60);
 }
 
+/* 3.7.0 BUG-SEC-2：快捷方式里的 target/url/serverId 此前直接字符串拼接，
+   只要地址或服务器标识里带上引号与 $()，.command/.desktop 就会在用户双击时执行任意命令。
+   这里按两种目标格式分别转义 */
+function quotePosix(value) {
+  const raw = String(value == null ? '' : value);
+  return '"' + raw.replace(/(["\\$`])/g, '\\$1') + '"';
+}
+
+function quoteDesktopExec(value) {
+  const raw = String(value == null ? '' : value);
+  /* .desktop 的 Exec 还要把 % 转义成 %%，否则被当成字段码 */
+  return '"' + raw.replace(/(["\\$`])/g, '\\$1').replace(/%/g, '%%') + '"';
+}
+
 function create(input) {
   const active = store.activeServer();
   const serverId = String((input && input.serverId) || (active && active.id) || '');
@@ -53,8 +67,15 @@ function create(input) {
   const baseUrl = explicitUrl || (active ? String(active.url || '').replace(/\/+$/, '') + '/v' : '');
   const url = /^https?:\/\//i.test(baseUrl) ? baseUrl : '';
   const target = process.execPath;
+  /* 3.7.0 BUG-SEC-2：Windows 的 args 是命令行字符串，serverId 里的引号/反斜杠能把参数截断，
+     这里先剔掉引号与反斜杠，再统一按平台转义 */
+  const safeServerId = serverId.replace(/["\\]/g, '');
   const args = url
-    ? `${ARG_APP}"${url}" ${ARG_SERVER}"${serverId}"`
+    ? `${ARG_APP}"${url}" ${ARG_SERVER}"${safeServerId}"`
+    : '';
+  /* 3.7.0 BUG-SEC-2：macOS/Linux 走 shell，参数必须转义后再拼接 */
+  const posixArgs = url
+    ? `${ARG_APP}${quotePosix(url)} ${ARG_SERVER}${quotePosix(safeServerId)}`
     : '';
   const dir = String((input && input.dir) || defaultDir());
   try {
@@ -68,7 +89,9 @@ function create(input) {
       target,
       args,
       cwd: path.dirname(target),
-      icon: icon + ',0',
+      /* 3.7.0 BUG-STO-10：icon 里再拼 ",0" 又给 iconIndex，等于把索引指定两次，
+         不同 Electron 版本取值不一致。统一只保留 iconIndex */
+      icon,
       iconIndex: 0,
       description: name + ' - FNOS 应用快捷方式',
       appUserModelId: 'com.gushipu.fnos'
@@ -81,7 +104,7 @@ function create(input) {
   if (process.platform === 'darwin') {
     const file = path.join(dir, name + '.command');
     try {
-      fs.writeFileSync(file, `#!/bin/bash\nopen -a "${target}" --args ${args}\n`, { mode: 0o755 });
+      fs.writeFileSync(file, `#!/bin/bash\nopen -a ${quotePosix(target)} --args ${posixArgs}\n`, { mode: 0o755 });
       return { ok: true, file };
     } catch (err) {
       return { ok: false, error: (err && err.message) || '创建快捷方式失败' };
@@ -94,7 +117,7 @@ function create(input) {
       '[Desktop Entry]',
       'Type=Application',
       'Name=' + name,
-      'Exec="' + target + '" ' + args,
+      'Exec=' + quoteDesktopExec(target) + ' ' + posixArgs,
       'Terminal=false',
       'Categories=Network;'
     ].join('\n'), { mode: 0o755 });
@@ -184,17 +207,27 @@ function saveIcon(appId, dataUrl) {
   const raw = String(dataUrl || '');
   const m = raw.match(/^data:image\/(png|jpe?g|svg\+xml|webp);base64,(.+)$/i);
   if (!m) return { ok: false, error: '图标数据无效' };
-  const body = m[2];
-  if (body.length > MAX_ICON_BYTES) return { ok: false, error: '图标过大（超过 2MB）' };
+  /* 3.7.0 BUG-STO-7：大小要按解码后的字节数判断，base64 字符串长度会虚高约 1/3，
+     原来用字符串长度做阈值，实际允许写入的图标比声明上限大得多 */
+  const buf = Buffer.from(m[2], 'base64');
+  if (!buf.length) return { ok: false, error: '图标数据无效' };
+  if (buf.length > MAX_ICON_BYTES) return { ok: false, error: '图标过大（超过 2MB）' };
   const ext = /jpe?g/i.test(m[1]) ? 'jpg' : /svg/i.test(m[1]) ? 'svg' : /webp/i.test(m[1]) ? 'webp' : 'png';
+  const dir = iconDir();
   try {
-    const file = path.join(iconDir(), appKey(appId) + '.' + ext);
-    for (const name of fs.readdirSync(iconDir())) {
+    const file = path.join(dir, appKey(appId) + '.' + ext);
+    /* 3.7.0 BUG-STO-9：先写临时文件再原子改名。原实现先删同 key 所有文件再写，
+       两次写入并发时后一次可能删掉前一次刚写好的图标，最终两边都没图 */
+    const tmp = path.join(dir, appKey(appId) + '.' + ext + '.tmp-' + process.pid + '-' + Date.now());
+    fs.writeFileSync(tmp, buf);
+    fs.renameSync(tmp, file);
+    /* 旧扩展名的图标在写入成功之后才清理，失败也不影响新图标 */
+    for (const name of fs.readdirSync(dir)) {
+      if (name === path.basename(file) || name.indexOf('.tmp-') >= 0) continue;
       if (name.startsWith(appKey(appId) + '.')) {
-        try { fs.unlinkSync(path.join(iconDir(), name)); } catch (err) { /* ignore */ }
+        try { fs.unlinkSync(path.join(dir, name)); } catch (err) { /* ignore */ }
       }
     }
-    fs.writeFileSync(file, Buffer.from(body, 'base64'));
     const list = readApps();
     const found = list.find((row) => row.appId === appId);
     if (found) {
@@ -205,6 +238,16 @@ function saveIcon(appId, dataUrl) {
     return { ok: true, iconPath: file };
   } catch (err) {
     return { ok: false, error: (err && err.message) || '图标写入失败' };
+  }
+}
+
+/* 3.7.0 BUG-STO-8：应用墙此前把每个应用的图标 base64 全量内联在 apps:list 的返回值里，
+   收录几十个应用后单次 IPC 就上兆。改为列表只带 hasIcon/iconVersion，图标按应用单独取 */
+function iconVersion(file) {
+  try {
+    return Math.floor(fs.statSync(file).mtimeMs) || 0;
+  } catch (err) {
+    return 0;
   }
 }
 
@@ -219,10 +262,20 @@ function listApps() {
       nasAddress: row.nasAddress,
       updatedAt: row.updatedAt || 0,
       hasIcon: exists,
-      icon: exists ? iconDataUrl(row.iconPath) : ''
+      iconVersion: exists ? iconVersion(row.iconPath) : 0
     };
   });
   return list.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+}
+
+/* 按需取单个应用的图标，配合 STO-8 的懒加载 */
+function readIcon(appId) {
+  const key = String(appId || '');
+  if (!key) return { ok: false, error: '缺少应用标识' };
+  const row = readApps().find((item) => item.appId === key);
+  if (!row || !row.iconPath) return { ok: false, error: '该应用没有本地图标' };
+  const icon = iconDataUrl(row.iconPath);
+  return icon ? { ok: true, icon } : { ok: false, error: '图标读取失败' };
 }
 
 function removeApp(appId) {
@@ -264,5 +317,5 @@ function info() {
 
 module.exports = {
   parseArgv, create, pickDir, info, ARG_APP, ARG_SERVER,
-  record, saveIcon, listApps, removeApp, iconDir, appsFile
+  record, saveIcon, listApps, readIcon, removeApp, iconDir, appsFile
 };

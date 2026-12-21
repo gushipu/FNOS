@@ -177,15 +177,30 @@ form.addEventListener('submit', async (event) => {
     return;
   }
   setBusy(true);
-  if (!forceConnect && !(await guardLocalNetwork(raw))) {
+  /* 3.7.0 BUG-REN-2：内网守卫本身也可能抛异常，异常时必须复位按钮，否则永久停在"连接中" */
+  try {
+    if (!forceConnect && !(await guardLocalNetwork(raw))) {
+      setBusy(false);
+      forceConnect = true;
+      submitBtn.textContent = '仍要连接';
+      return;
+    }
+  } catch (err) {
     setBusy(false);
-    forceConnect = true;
-    submitBtn.textContent = '仍要连接';
+    showError(`网络检测失败：${(err && err.message) || '未知错误'}`);
     return;
   }
   forceConnect = false;
-  const result = await window.fnos.connect.submit({ url: raw, name: nameInput.value.trim() });
-  setBusy(false);
+  /* 3.7.0 BUG-REN-2：IPC 调用必须捕获异常并复位按钮——原实现异常直接向上抛，
+     按钮永久卡在"连接中"，用户只能关掉窗口重开 */
+  let result = null;
+  try {
+    result = await window.fnos.connect.submit({ url: raw, name: nameInput.value.trim() });
+  } catch (err) {
+    result = { ok: false, error: (err && err.message) || '连接失败，请重试' };
+  } finally {
+    setBusy(false);
+  }
   if (!result || !result.ok) {
     showError((result && result.error) || '地址无效，请检查后重试');
     return;

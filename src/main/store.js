@@ -68,6 +68,9 @@ const DEFAULTS = {
     lockOnStart: false,
     lockIdleMinutes: 0,
     lockPassword: null,
+    /* 3.7.0 BUG-SEC-10：解锁失败计数与封禁截止时间需要跨重启保留，否则重启即清零 */
+    lockFailCount: 0,
+    lockFailBlockUntil: 0,
     bossKeyEnabled: true,
     bossKey: 'Control+Shift+H',
 
@@ -160,10 +163,27 @@ function init() {
   vaultBlocked = !vaultInfo.ok;
   if (vaultBlocked) {
     log.error('凭据库本次无法解密，已进入保护状态，原密文保持不变', vaultInfo.reason);
+    /* 3.7.0 BUG-SEC-9：解不开/安全存储不可用时先把整份配置另存一份，
+       否则后续任何一次迁移或用户手动清理都可能把仍有价值的旧密文彻底覆盖掉 */
+    backupVault();
   } else if (!secure.canEncrypt()) {
-    log.warn('系统安全存储不可用，凭据将以明文形式保存在本地配置中');
+    /* 3.7.0 BUG-SEC-6：安全存储不可用时不再退化为明文落盘，只提示重新登录保存 */
+    log.warn('系统安全存储不可用，登录凭据本次不会被保存');
   }
   return state;
+}
+
+/* 3.7.0 BUG-SEC-9：密文异常时留一份带时间戳的配置备份，供后续人工/工具恢复 */
+function backupVault() {
+  try {
+    if (!configFile || !fs.existsSync(configFile)) return;
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const backup = configFile + '.vault-bak-' + stamp;
+    fs.copyFileSync(configFile, backup);
+    log.error('凭据密文存在异常，配置文件已备份', backup);
+  } catch (err) {
+    log.error('凭据密文备份失败', err && err.message);
+  }
 }
 
 /* 3.6.2 P3-4：一份持续损坏的配置会在每次启动时新增一份备份，userData 会无限膨胀。
@@ -185,16 +205,27 @@ function pruneBadBackups() {
   }
 }
 
+/* 3.7.0 BUG-STO-2：写盘结果必须回传，调用方此前收到的一律是"保存成功"，
+   磁盘满、目录只读、被安全软件拦截时用户的设置其实一条都没落盘 */
 function writeNow() {
-  if (!configFile) return;
+  if (!configFile) return false;
   const tmp = configFile + '.tmp';
   try {
     /* 保护状态下原密文字段整段保留：内存 vault 此刻是空的，写回去等于清库 */
-    if (!vaultBlocked) state.vault = secure.writeBlob(vault);
+    if (!vaultBlocked) {
+      /* 3.7.0 BUG-SEC-6：加密失败时保留磁盘上的旧密文，绝不写成明文 */
+      const secured = secure.writeBlobEx(vault);
+      if (secured.ok) state.vault = secured.token;
+      else log.error('凭据库无法加密，保留原密文不覆盖', secured.error);
+    }
     fs.writeFileSync(tmp, JSON.stringify(state, null, 2), 'utf8');
     fs.renameSync(tmp, configFile);
+    lastSavedAt = Date.now();
+    return true;
   } catch (err) {
     log.error('保存配置失败', err && err.message);
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (e2) { /* ignore */ }
+    return false;
   }
 }
 
@@ -202,6 +233,8 @@ function writeNow() {
    逐次落盘会把整份 JSON 重复写很多遍，既慢又伤盘。 */
 let persistTimer = null;
 let persistDirty = false;
+/* 3.7.0 BUG-STO-2：记录最近一次成功落盘时间，写失败时 UI 与日志都能给出可核对的时间点 */
+let lastSavedAt = 0;
 
 function persist() {
   persistDirty = true;
@@ -214,15 +247,16 @@ function persist() {
   }, 120);
 }
 
-/* 退出前把未落盘的变更同步刷掉，避免节流窗口内的最后一次修改丢失 */
+/* 退出前把未落盘的变更同步刷掉，避免节流窗口内的最后一次修改丢失。
+   3.7.0 BUG-STO-16：返回是否落盘成功，退出流程据此决定能否直接 exit */
 function flushPersist() {
   if (persistTimer) {
     clearTimeout(persistTimer);
     persistTimer = null;
   }
-  if (!persistDirty) return;
+  if (!persistDirty) return true;
   persistDirty = false;
-  writeNow();
+  return writeNow();
 }
 
 function get() {
@@ -386,6 +420,12 @@ function vaultSet(id, data) {
   if (!id) return { ok: false, error: '缺少服务器标识' };
   const username = String((data && data.username) || '');
   const password = String((data && data.password) || '');
+  /* 3.7.0 BUG-SEC-6：安全存储不可用时不再把凭据明文写进 config.json，
+     宁可明确告知"本次未保存"，也不留下一份永远删不掉的明文口令 */
+  if (!secure.canEncrypt() && (username || password)) {
+    log.warn('系统安全存储不可用，拒绝以明文保存凭据', id);
+    return { ok: false, encrypted: false, error: '系统安全存储不可用，登录凭据未保存，请检查系统钥匙串/凭据管理器后重试' };
+  }
   if (!username && !password) {
     delete vault[id];
   } else {

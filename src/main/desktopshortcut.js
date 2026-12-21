@@ -77,16 +77,26 @@ function linksTargeting(dir) {
   return found;
 }
 
+/* 3.7.0 BUG-IPC-4：writeShortcutLink 的返回值代表"到底写没写成功"，必须往上传。
+   桌面被 OneDrive 接管、目录不存在、权限不足时它会返回 false，
+   原实现不看返回值，于是托盘和设置页都提示"已创建"，桌面上却什么都没有。 */
 function writeLink(linkPath, mode, iconPath) {
   const exe = process.execPath;
-  shell.writeShortcutLink(linkPath, mode, {
-    target: exe,
-    cwd: path.dirname(exe),
-    description: DESCRIPTION,
-    icon: iconPath,
-    iconIndex: 0,
-    appUserModelId: 'com.gushipu.fnos'
-  });
+  try {
+    const done = shell.writeShortcutLink(linkPath, mode, {
+      target: exe,
+      cwd: path.dirname(exe),
+      description: DESCRIPTION,
+      icon: iconPath,
+      iconIndex: 0,
+      appUserModelId: 'com.gushipu.fnos'
+    });
+    if (!done) console.warn('[desktop-shortcut] writeShortcutLink 返回 false', linkPath);
+    return done === true;
+  } catch (err) {
+    console.warn('[desktop-shortcut] writeShortcutLink 抛错', linkPath, err && err.message);
+    return false;
+  }
 }
 
 /* 单个快捷方式：目标/工作目录/图标不一致才重写，内容一致时保持原样（避免每次启动写盘） */
@@ -101,12 +111,10 @@ function ensureLink(linkPath, iconPath, existing) {
     const sameIcon = sameFile(info.icon, iconPath);
     const sameCwd = sameFile(info.cwd, path.dirname(exe));
     if (sameTarget && sameIcon && sameCwd) return 'unchanged';
-    writeLink(linkPath, 'update', iconPath);
-    return 'updated';
+    return writeLink(linkPath, 'update', iconPath) ? 'updated' : 'update-failed';
   }
 
-  writeLink(linkPath, 'create', iconPath);
-  return 'created';
+  return writeLink(linkPath, 'create', iconPath) ? 'created' : 'create-failed';
 }
 
 function iconSignature(iconPath) {
@@ -185,15 +193,20 @@ function ensureDesktopShortcut() {
   }
 
   let changed = false;
+  /* 3.7.0 BUG-IPC-4：记录真实写入结果，失败时不能再对外宣称"已创建" */
+  let created = false;
+  let failed = 0;
 
   if (existing.length) {
     /* 第二步：只要有一份就不新建，仅就地纠正目标/工作目录/图标 */
     for (const link of existing) {
       try {
         const state = ensureLink(link.path, iconPath, link.info);
-        if (state !== 'unchanged') changed = true;
+        if (state === 'updated' || state === 'created') changed = true;
+        if (state === 'update-failed' || state === 'create-failed') failed += 1;
         result.actions.push({ dir: link.dir, file: link.name, state });
       } catch (err) {
+        failed += 1;
         result.actions.push({ dir: link.dir, file: link.name, state: 'error' });
       }
       if (isUserDir(link.dir)) {
@@ -217,11 +230,19 @@ function ensureDesktopShortcut() {
     try {
       const linkPath = path.join(targetDir, LINK_NAME);
       const state = ensureLink(linkPath, iconPath, null);
-      if (state !== 'unchanged') changed = true;
+      if (state === 'created') {
+        changed = true;
+        created = true;
+        if (isUserDir(targetDir)) result.user = linkPath;
+        else result.public = linkPath;
+      } else if (state === 'create-failed') {
+        /* 写盘失败：不登记路径、不写首启标记，下次启动继续重试 */
+        failed += 1;
+        console.warn('[desktop-shortcut] 桌面快捷方式创建失败', linkPath);
+      }
       result.actions.push({ dir: targetDir, file: LINK_NAME, state });
-      if (isUserDir(targetDir)) result.user = linkPath;
-      else result.public = linkPath;
     } catch (err) {
+      failed += 1;
       result.actions.push({ dir: targetDir, file: LINK_NAME, state: 'create-failed' });
     }
   }
@@ -230,8 +251,11 @@ function ensureDesktopShortcut() {
   /* 图标文件本身变化（换版本换了 ico）才清一次缓存，避免每次启动都重建整个图标缓存 */
   if (shouldClearCache(iconSignature(iconPath))) refreshIconCache(true);
 
-  if (firstRun) markShortcutCreated();
-  result.ok = true;
+  /* 3.7.0 BUG-IPC-4：只有桌面上确实存在一份指向本程序的快捷方式时才写首启标记。
+     否则一旦写盘失败，标记却已落下，后续启动再也不会自动重试，用户永远等不到图标。 */
+  if (firstRun && (existing.length > 0 || created)) markShortcutCreated();
+  result.failed = failed;
+  result.ok = failed === 0 && (existing.length > 0 || created);
   return result;
 }
 

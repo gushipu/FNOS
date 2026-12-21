@@ -57,6 +57,17 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path mpv | Out-Null
+          # 3.7.0 BUG-BLD-2：第三方内核必须与仓库登记的摘要逐字节吻合，缺失登记即视为失败
+          $checksums = 'build/mpv-checksums.txt'
+          function Assert-Checksum([string]$file, [string]$key) {
+            if (-not (Test-Path $checksums)) { throw "缺少摘要清单 $checksums，禁止使用未校验的第三方二进制" }
+            $line = Select-String -Path $checksums -Pattern ("^\s*([0-9a-fA-F]{64})\s+\*?" + [regex]::Escape($key) + "\s*$")
+            if (-not $line) { throw "第三方资产 $key 未在 $checksums 中登记摘要，请先固定摘要再构建" }
+            $expect = $line.Matches[0].Groups[1].Value.ToLower()
+            $actual = (Get-FileHash -Algorithm SHA256 -Path $file).Hash.ToLower()
+            if ($actual -ne $expect) { throw "第三方资产 $key 摘要不匹配：期望 $expect，实际 $actual" }
+            Write-Host "摘要校验通过：$key"
+          }
           $zipUrl = "https://github.com/${{ github.repository }}/releases/download/mpv-runtime/mpv-runtime-x86_64.zip"
           $ok = $false
           try {
@@ -67,6 +78,7 @@ jobs:
             Write-Warning "本仓库 mpv-runtime 资源不可用：$($_.Exception.Message)"
           }
           if ($ok) {
+            Assert-Checksum 'mpv-runtime.zip' 'mpv-runtime-x86_64.zip'
             Expand-Archive -Path mpv-runtime.zip -DestinationPath mpv-extract -Force
           } else {
             Write-Warning '回落到 zhongfly/mpv-winbuild 官方构建'
@@ -74,6 +86,7 @@ jobs:
             $asset = $rel.assets | Where-Object { $_.name -like 'mpv-x86_64-*.7z' } | Select-Object -First 1
             if (-not $asset) { throw '未找到可用的 mpv 构建资产' }
             Invoke-WebRequest -Uri $asset.browser_download_url -OutFile mpv-runtime.7z -TimeoutSec 900
+            Assert-Checksum 'mpv-runtime.7z' $asset.name
             $sevenZip = 'C:\Program Files\7-Zip\7z.exe'
             if (-not (Test-Path $sevenZip)) { $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue).Source }
             if (-not $sevenZip) { throw '缺少 7z 解压工具' }
@@ -91,6 +104,20 @@ jobs:
           # Windows 的 mpv.exe 是 PE 格式，macOS 必须用 Mach-O 内核
           # 优先取本仓库 mpv-runtime Release 缓存的 macOS 内核，缺失时回落到 mpv 官方 CI 的 macOS 构建
           base="https://github.com/${{ github.repository }}/releases/download/mpv-runtime"
+          checksums="build/mpv-checksums.txt"
+          # 3.7.0 BUG-BLD-2：macOS 内核同样是第三方二进制，先比摘要再解压
+          assert_checksum() {
+            local file="$1"
+            local key="$2"
+            [ -f "$checksums" ] || { echo "缺少摘要清单 $checksums，禁止使用未校验的第三方二进制"; exit 1; }
+            local expect
+            expect="$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+\*?${key}$" "$checksums" | head -n 1 | awk '{print tolower($1)}')"
+            [ -n "$expect" ] || { echo "第三方资产 $key 未在 $checksums 中登记摘要"; exit 1; }
+            local actual
+            actual="$(shasum -a 256 "$file" | awk '{print tolower($1)}')"
+            [ "$actual" = "$expect" ] || { echo "第三方资产 $key 摘要不匹配：期望 $expect，实际 $actual"; exit 1; }
+            echo "摘要校验通过：$key"
+          }
           official_json=""
           pick() {
             printf '%s' "$official_json" | /usr/bin/python3 -c "import json,re,sys;d=json.load(sys.stdin);p=sys.argv[1];m=[a['browser_download_url'] for a in d.get('assets',[]) if re.search(p,a['name'])];print(m[0] if m else '')" "$1"
@@ -103,6 +130,7 @@ jobs:
             rm -rf "unpack-$dest"
             mkdir -p "unpack-$dest"
             if curl -fsSL --retry 3 -o "mpv-$dest.zip" "$base/$asset" \
+              && assert_checksum "mpv-$dest.zip" "$asset" \
               && unzip -q -o "mpv-$dest.zip" -d "unpack-$dest" \
               && [ -d "unpack-$dest/mpv.app" ]; then
               echo "使用 mpv-runtime Release 内核 $asset"
@@ -118,6 +146,7 @@ jobs:
               fi
               echo "下载 $url"
               curl -sSL --retry 3 -o "mpv-$dest.zip" "$url"
+              assert_checksum "mpv-$dest.zip" "$(basename "$url")"
               rm -rf "unpack-$dest"
               mkdir -p "unpack-$dest"
               unzip -q -o "mpv-$dest.zip" -d "unpack-$dest"
@@ -129,7 +158,9 @@ jobs:
             # zip 打包会丢失可执行位，解压后需显式补回，否则应用无法拉起内核
             chmod +x "mpv/$dest/mpv.app/Contents/MacOS/"*
             # arm64 上未签名二进制会被系统直接 kill，这里统一补一次 ad-hoc 签名
-            codesign --force --deep --sign - "mpv/$dest/mpv.app" || echo "ad-hoc 签名失败，跳过"
+            # 3.7.0 BUG-BLD-2：签名失败必须让构建失败，此前 "|| echo 跳过" 会产出无法启动的内核
+            codesign --force --deep --sign - "mpv/$dest/mpv.app"
+            codesign --verify --deep --strict "mpv/$dest/mpv.app"
             ls -l "mpv/$dest/mpv.app/Contents/MacOS/mpv"
           done
           test -x mpv/mac-arm64/mpv.app/Contents/MacOS/mpv
@@ -160,8 +191,24 @@ jobs:
           mkdir -p release
           find artifacts -type f \( -name '*.exe' -o -name '*.dmg' \) -exec cp {} release/ \;
           ls -lh release
+          # 3.7.0 BUG-BLD-2：没有安装包就发版等于发空更新，直接失败
+          test -n "$(find release -type f -name '*.exe' -o -type f -name '*.dmg')" || { echo "未收集到任何安装包，终止发布"; exit 1; }
+      - name: 生成发布摘要
+        run: |
+          # 3.7.0 BUG-BLD-2：发布物必须附带 SHA256，客户端据此判断"有无官方摘要"并决定是否自动安装
+          cd release
+          for f in *; do
+            [ -f "$f" ] || continue
+            if [ "$(stat -c %s "$f")" -lt 1048576 ]; then
+              echo "安装包 $f 体积异常（$(stat -c %s "$f") 字节），终止发布"
+              exit 1
+            fi
+          done
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | sort | while IFS= read -r f; do sha256sum "$f"; done > SHA256SUMS.txt
+          cat SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
-          files: release/*
+          files: |
+            release/*
           generate_release_notes: true
-          fail_on_unmatched_files: false
+          fail_on_unmatched_files: true

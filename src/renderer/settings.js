@@ -288,7 +288,9 @@ async function loadServers() {
         scanBtn.textContent = '检测中…';
         candidates.innerHTML = '';
         const res = await api.net.lanScan({ serverId: server.id });
-        const list = ((res && res.list) || []).filter((item) => item.verified);
+        /* 3.7.0 BUG-NET-7：候选只需"看起来像飞牛"（suspect），
+           是否属于本设备由硬件身份标注与用户确认决定，不能用对端自称的 verified */
+        const list = ((res && res.list) || []).filter((item) => item.suspect || item.verified);
         scanBtn.disabled = false;
         scanBtn.textContent = '检测内网';
         if (!list.length) {

@@ -95,6 +95,10 @@ function makeNote(text, tone) {
 
 async function patchSettings(payload) {
   const next = await api.settings.patch(payload);
+  /* 3.7.0 BUG-STO-2：主进程明确回传 saved=false 时必须提示，不能让用户以为设置已生效 */
+  if (next && next.saved === false && typeof window.toast === 'function') {
+    window.toast('设置未能写入磁盘（目录只读或空间不足），本次修改不会保留', { type: 'error' });
+  }
   currentSettings = next || currentSettings;
   return currentSettings;
 }

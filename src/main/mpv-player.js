@@ -266,7 +266,7 @@ function perfArgs() {
 }
 
 // ---------- 嵌入式 MPV 播放器（带 named-pipe IPC）----------
-const _corner = { proc: null, ready: false, queue: null, spawnAt: 0, fbAt: 0, buildAt: 0, ownerWaits: new Map() };
+const _corner = { proc: null, ready: false, queue: null, spawnAt: 0, fbAt: 0, buildAt: 0, ownerWaits: new Map(), outBuf: '' };
 
 // ---------- /2.24.1 圆角常驻 helper（模块级单例，与 player 实例解耦）----------
 // 圆角 helper 的 C# 编译产物缓存路径（首次 Add-Type 要编译 C#，落盘后下次直接 LoadFrom 复用）
@@ -444,31 +444,51 @@ function ensureCornerHelper() {
     _corner.queue = null;
     try { proc.stdin.on('error', () => {}); } catch (_) {}
     try { proc.stdout.on('error', () => {}); } catch (_) {}
+    /* 3.7.0 BUG-MPV-8：stdout 必须先按行缓冲再匹配，否则 OWNER/READY 被管道拆包后永远匹配不到 */
     proc.stdout.on('data', (buf) => {
-      const t = buf.toString('utf8');
-      // owner 指令回执（OWNER <mpvPid> <设置后的 owner hwnd>）
-      if (t.indexOf('OWNER ') >= 0) {
-        for (const ln of t.split(/\r?\n/)) {
-          const m = ln.trim().match(/^OWNER\s+(\d+)\s+(-?\d+)$/);
-          if (!m || !_corner.ownerWaits) continue;
+      _corner.outBuf = (_corner.outBuf || '') + buf.toString('utf8');
+      // 兜底：异常输出无换行时截断缓冲，避免无限增长
+      if (_corner.outBuf.length > 8192) _corner.outBuf = _corner.outBuf.slice(-4096);
+      let idx;
+      while ((idx = _corner.outBuf.indexOf('\n')) >= 0) {
+        const ln = _corner.outBuf.slice(0, idx).replace(/\r$/, '').trim();
+        _corner.outBuf = _corner.outBuf.slice(idx + 1);
+        if (!ln) continue;
+        // owner 指令回执（OWNER <mpvPid> <设置后的 owner hwnd>）
+        const m = ln.match(/^OWNER\s+(\d+)\s+(-?\d+)$/);
+        if (m) {
           const wpid = Number(m[1]);
-          const w = _corner.ownerWaits.get(wpid);
+          const w = _corner.ownerWaits && _corner.ownerWaits.get(wpid);
           if (!w) continue;
           _corner.ownerWaits.delete(wpid);
+          if (w.timer) { try { clearTimeout(w.timer); } catch (_) {} }
           try { w.cb && w.cb(m[2]); } catch (_) {}
+          continue;
+        }
+        if (ln.indexOf('READY') >= 0 && !_corner.ready) {
+          _corner.ready = true;
+          // 常驻 helper 就绪后再后台编 DLL，避免抢 CPU 影响首帧圆角
+          try { buildCornerDll(); } catch (_) {}
+          const q = _corner.queue;
+          _corner.queue = null;
+          if (q) { try { proc.stdin.write(q); } catch (_) {} }
         }
       }
-      if (t.indexOf('READY') >= 0) {
-        _corner.ready = true;
-        // 常驻 helper 就绪后再后台编 DLL，避免抢 CPU 影响首帧圆角
-        try { buildCornerDll(); } catch (_) {}
-        const q = _corner.queue;
-        _corner.queue = null;
-        if (q) { try { proc.stdin.write(q); } catch (_) {} }
-      }
     });
-    proc.on('error', () => { if (_corner.proc === proc) { _corner.proc = null; _corner.ready = false; } });
-    proc.on('exit', () => { if (_corner.proc === proc) { _corner.proc = null; _corner.ready = false; } });
+    /* 3.7.0 BUG-MPV-8：helper 退出/出错时立即让所有等待 owner 回执的调用方失败，避免重试链永久悬挂 */
+    const _dropWaits = () => {
+      if (_corner.proc === proc) { _corner.proc = null; _corner.ready = false; }
+      const waits = _corner.ownerWaits;
+      if (!waits || !waits.size) return;
+      const list = Array.from(waits.values());
+      waits.clear();
+      for (const w of list) {
+        if (w && w.timer) { try { clearTimeout(w.timer); } catch (_) {} }
+        try { w && w.cb && w.cb('-1'); } catch (_) {}
+      }
+    };
+    proc.on('error', _dropWaits);
+    proc.on('exit', _dropWaits);
     try { proc.unref(); } catch (_) {}
     try { if (proc.stdin.unref) proc.stdin.unref(); } catch (_) {}
     try { if (proc.stdout.unref) proc.stdout.unref(); } catch (_) {}
@@ -513,16 +533,40 @@ function cornerFallbackOnce(pid, mode, d, halfD) {
 function requestOwner(pid, hwndStr, cb) {
   if (process.platform !== 'win32') { try { cb && cb('-1'); } catch (_) {} return; }
   const line = 'o ' + pid + ' ' + hwndStr + '\n';
+  const waits = _corner.ownerWaits;
+  const entry = { hwnd: hwndStr, cb: cb, timer: null };
+  /* 3.7.0 BUG-MPV-8：等待回执必须带超时，背压丢弃/管道异常也要回调失败，否则 attachOwner 永久挂起 */
+  const fail = (why) => {
+    try {
+      if (waits && waits.get(pid) === entry) waits.delete(pid);
+      if (entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
+    } catch (_) {}
+    try { log.warn('圆角助手 owner 回执失败', why); } catch (_) {}
+    try { cb && cb('-1'); } catch (_) {}
+  };
   try {
-    if (_corner.ownerWaits) _corner.ownerWaits.set(pid, { hwnd: hwndStr, cb: cb });
+    if (waits) {
+      const old = waits.get(pid);
+      if (old && old.timer) { try { clearTimeout(old.timer); } catch (_) {} }
+      waits.set(pid, entry);
+      entry.timer = setTimeout(() => fail('timeout'), 3000);
+      if (entry.timer.unref) entry.timer.unref();
+    }
   } catch (_) {}
   const proc = ensureCornerHelper();
-  if (!proc) { ownerFallbackOnce(pid, hwndStr, cb); return; }
+  if (!proc) {
+    try {
+      if (waits && waits.get(pid) === entry) waits.delete(pid);
+      if (entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
+    } catch (_) {}
+    ownerFallbackOnce(pid, hwndStr, cb);
+    return;
+  }
   if (!_corner.ready) { _corner.queue = (_corner.queue || '') + line; return; }
   try {
-    if (proc.stdin.writableLength && proc.stdin.writableLength > 16384) return;
+    if (proc.stdin.writableLength && proc.stdin.writableLength > 16384) { fail('backpressure'); return; }
     proc.stdin.write(line);
-  } catch (_) {}
+  } catch (err) { fail((err && err.message) || 'write-fail'); }
 }
 
 // 周期性补挂 owner（mpv 进出全屏/换片时可能重建窗口样式导致 owner 丢失）。
@@ -622,6 +666,20 @@ class MpvPlayer extends EventEmitter {
     this._lastLoadedAt = 0;   // 上次成功 file-loaded 时间
     this._startOpts = null;   // 最近一次 start() 参数（用于进程崩溃后自动重启）
     this._restartTries = 0;   // 进程崩溃自动重启次数
+    /* 3.7.0 BUG-MPV-4：崩溃自愈定时器句柄 + 代际，避免 start() 重置标志后重复 spawn 泄漏旧进程 */
+    this._restartTimer = null;
+    this._restartGen = 0;
+    /* 3.7.0 BUG-MPV-13/14：IPC 重连链代际 + 重连定时器句柄，旧链接不得再起新链 */
+    this._pipeGen = 0;
+    this._retryTimer = null;
+    /* 3.7.0 BUG-MPV-1：就绪 promise 的 reject 出口、失败原因缓存与 spawn 失败标记 */
+    this._rejectReady = null;
+    this._readyError = null;
+    this._spawnFailed = false;
+    /* 3.7.0 BUG-MPV-5：断流恢复的 in-flight 标记，冷却只对"无在途恢复"生效 */
+    this._recovering = false;
+    /* 3.7.0 BUG-MPV-12：owner 挂接重试定时器句柄，stop() 可取消 */
+    this._ownerTimer = null;
     this._manualStop = false; // 是否为主动停止（stop/destroy），主动停止不自愈
     this._quitByUser = false; // 用户点 mpv 窗口自带关闭按钮（end-file reason=quit）→ 正常退出，不崩溃自愈
     this._coreIdle = false;   // mpv core-idle 属性（true=播放核心空闲，卡住/暂停时为真）
@@ -702,6 +760,16 @@ class MpvPlayer extends EventEmitter {
     this.connected = false;
     this._readyPromise = null;
     this._resolveReady = null;
+    /* 3.7.0 BUG-MPV-1：新进程启动必须清掉上次的失败原因，否则新实例永远直接 reject */
+    this._rejectReady = null;
+    this._readyError = null;
+    this._spawnFailed = false;
+    /* 3.7.0 BUG-MPV-4：start() 递增自愈代际并清掉在途自愈定时器，
+       重启期间旧崩溃残留的定时器不得再 spawn 出第二个 mpv 进程 */
+    this._restartGen = (this._restartGen || 0) + 1;
+    if (this._restartTimer) { try { clearTimeout(this._restartTimer); } catch (_) {} this._restartTimer = null; }
+    /* 3.7.0 BUG-MPV-5：新进程不该继承上一次的恢复 in-flight 状态 */
+    this._recovering = false;
     // 新进程的窗口不在旧位置上，AppleScript 去重键必须清空（_asOk 保留：授权是进程外的）
     this._lastAsKey = '';
     this._asBusy = false;
@@ -900,6 +968,9 @@ class MpvPlayer extends EventEmitter {
       this.proc = spawn(exe, args, { windowsHide: false, env: childEnv });
     } catch (e) {
       this._dead = true;
+      this._spawnFailed = true;
+      /* 3.7.0 BUG-MPV-2：同步 spawn 异常同样要 reject 就绪 promise，否则调用方等一个永不 settle 的 promise */
+      this._failReady(e);
       throw e;
     }
     this._startTime = Date.now();
@@ -928,7 +999,16 @@ class MpvPlayer extends EventEmitter {
     };
     this.proc.stdout?.on('data', d => _fwd(d.toString()));
     this.proc.stderr?.on('data', d => _fwd(d.toString()));
-    this.proc.on('error', err => { this.emit('log', 'spawn error: ' + err.message); });
+    /* 3.7.0 BUG-MPV-1：spawn 失败必须置 _dead 并 reject 就绪 promise，否则 loadfile 永久挂起，界面黑屏且无任何提示 */
+    this.proc.on('error', err => {
+      const e = err || new Error('mpv spawn error');
+      this.emit('log', 'spawn error: ' + (e.message || e));
+      this._spawnFailed = true;
+      this._dead = true;
+      this.connected = false;
+      this._failReady(e);
+      try { this.emit('fatal', e); } catch (_) {}
+    });
     this.proc.on('exit', (code, sig) => {
       const userClosed = this._quitByUser || this._manualStop;
       this._stopWatchdog();
@@ -949,9 +1029,14 @@ class MpvPlayer extends EventEmitter {
         this._restartTries++;
         const delay = Math.min(4000, 800 * this._restartTries);
         this.emit('log', 'mpv process crashed (' + (sig || code) + '), auto-restart #' + this._restartTries + ' in ' + delay + 'ms');
-        setTimeout(() => {
+        /* 3.7.0 BUG-MPV-4：自愈定时器存为实例字段并带代际校验——start()/stop() 会递增代际，
+           避免"旧崩溃的定时器在 start() 重置标志后又 spawn 一次"，造成旧 mpv 进程泄漏 */
+        if (this._restartTimer) { try { clearTimeout(this._restartTimer); } catch (_) {} }
+        const myGen = ++this._restartGen;
+        this._restartTimer = setTimeout(() => {
+          this._restartTimer = null;
+          if (myGen !== this._restartGen || this._manualStop || this._quitByUser) return;
           try {
-            if (this._manualStop || this._quitByUser) return;
             const opts = Object.assign({}, this._startOpts || {});
             this.start(opts);
             // 等 IPC 就绪后续播上一个流（保留直播标记与鉴权头）
@@ -982,27 +1067,52 @@ class MpvPlayer extends EventEmitter {
     return true;
   }
 
+  /* 3.7.0 BUG-MPV-1：统一的"就绪失败"出口——缓存失败原因并 reject 挂起的 ready promise，
+     让 loadfile/play 立刻拿到错误，而不是等一个永远不会 settle 的 Promise */
+  _failReady(err) {
+    const e = (err instanceof Error) ? err : new Error(String(err || 'mpv not ready'));
+    this._readyError = e;
+    const rej = this._rejectReady;
+    this._resolveReady = null;
+    this._rejectReady = null;
+    this._readyPromise = null;
+    if (rej) { try { rej(e); } catch (_) {} }
+  }
+
   // 返回一个在 IPC 就绪后 resolve 的 Promise；用缓存 promise 而非 once('ipc-ready')，
   // 避免"事件已触发、监听才注册"的竞态导致 loadfile 永不发送（mpv 停在待机画面）。
   _whenReady() {
     if (this.connected) return Promise.resolve();
+    /* 3.7.0 BUG-MPV-1：已失败 / 已死亡时立即 reject，不再返回永不 settle 的 promise */
+    if (this._readyError) return Promise.reject(this._readyError);
+    if (this._dead) return Promise.reject(new Error('mpv not running'));
     if (!this._readyPromise) {
       // 修复：执行器参数名必须与函数体内引用一致（原写成 resolve 却用 res，
       //   mpv 崩溃/未连接时 loadfile 走到这里会抛 "res is not defined"，导致 mpv.embed.fail）。
-      this._readyPromise = new Promise(res => { this._resolveReady = res; });
+      this._readyPromise = new Promise((res, rej) => { this._resolveReady = res; this._rejectReady = rej; });
+      // 无人 await 时也避免 unhandledRejection 噪音（真正的调用方仍会拿到 reject）
+      this._readyPromise.catch(() => {});
     }
     return this._readyPromise;
   }
 
   _connectPipe(attempt) {
+    /* 3.7.0 BUG-MPV-13/14：记录本连接链代际与 socket 归属，旧链/旧 socket 的回调不得再改实例状态 */
+    const gen = this._pipeGen;
     if (this._dead || attempt > 40) {
-      if (attempt > 40) this.emit('log', 'mpv ipc connect timeout');
+      if (attempt > 40) {
+        this.emit('log', 'mpv ipc connect timeout');
+        /* 3.7.0 BUG-MPV-1：连接超时同样要 reject 就绪 promise，避免上层永久等待 */
+        this._failReady(new Error('mpv ipc connect timeout'));
+      }
       return;
     }
     const sock = net.connect(this.pipePath);
     this.sock = sock;
     let buf = '';
+    const stale = () => gen !== this._pipeGen || this._dead || this.sock !== sock;
     sock.on('connect', () => {
+      if (stale()) { try { sock.destroy(); } catch (_) {} return; }
       this.connected = true;
       // 起播耗时埋点（spawn -> IPC 就绪）。便于诊断"加载慢"是卡在进程启动还是等取流。
       try {
@@ -1044,6 +1154,8 @@ class MpvPlayer extends EventEmitter {
       this._startWatchdog();
     });
     sock.on('data', chunk => {
+      /* 3.7.0 BUG-MPV-14：旧 socket 迟到的数据不得再进入命令/事件分发 */
+      if (stale()) return;
       buf += chunk.toString('utf8');
       let idx;
       while ((idx = buf.indexOf('\n')) >= 0) {
@@ -1053,18 +1165,40 @@ class MpvPlayer extends EventEmitter {
       }
     });
     sock.on('error', () => {
+      /* 3.7.0 BUG-MPV-14：旧 socket 的 error 只销毁自己，不改实例状态、不再起新链 */
+      if (stale()) { try { sock.destroy(); } catch (_) {} return; }
       this.connected = false;
       sock.destroy();
-      if (!this._dead) setTimeout(() => this._connectPipe(attempt + 1), 200);
+      /* 3.7.0 BUG-MPV-13：重连定时器存为实例字段，同一时刻只保留一条重连链，stop/destroy 可取消 */
+      if (!this._dead) {
+        if (this._retryTimer) { try { clearTimeout(this._retryTimer); } catch (_) {} }
+        const myGen = gen;
+        this._retryTimer = setTimeout(() => {
+          this._retryTimer = null;
+          if (myGen !== this._pipeGen || this._dead) return;
+          this._connectPipe(attempt + 1);
+        }, 200);
+      }
     });
-    sock.on('close', () => { this.connected = false; });
+    sock.on('close', () => {
+      /* 3.7.0 BUG-MPV-14：旧 socket 关闭不影响新连接的状态判定 */
+      if (stale()) return;
+      this.connected = false;
+    });
   }
 
   _closeSocket() {
-    try { this.sock && this.sock.destroy(); } catch (_) {}
+    /* 3.7.0 BUG-MPV-13：关闭时递增代际、清掉重连定时器，使旧 socket 的所有回调彻底失效 */
+    this._pipeGen++;
+    if (this._retryTimer) { try { clearTimeout(this._retryTimer); } catch (_) {} this._retryTimer = null; }
+    const sock = this.sock;
     this.sock = null;
+    try { sock && sock.destroy(); } catch (_) {}
     this.connected = false;
-    for (const [, rej] of this._pending) { try { rej(new Error('mpv ipc closed')); } catch (_) {} }
+    for (const [, item] of this._pending) {
+      if (item && item.timer) { try { clearTimeout(item.timer); } catch (_) {} }
+      try { (item && item.reject ? item.reject : item)(new Error('mpv ipc closed')); } catch (_) {}
+    }
     this._pending.clear();
   }
 
@@ -1072,10 +1206,14 @@ class MpvPlayer extends EventEmitter {
     let msg;
     try { msg = JSON.parse(line); } catch (_) { return; }
     if (msg.request_id && this._pending.has(msg.request_id)) {
-      const { resolve, reject } = this._pending.get(msg.request_id);
+      const item = this._pending.get(msg.request_id);
       this._pending.delete(msg.request_id);
-      if (msg.error && msg.error !== 'success') reject(new Error(msg.error));
-      else resolve(msg.data);
+      /* 3.7.0 BUG-MPV-10：回执到达即清掉超时定时器，不再泄漏 */
+      if (item && item.timer) { try { clearTimeout(item.timer); } catch (_) {} item.timer = null; }
+      const resolve = item && item.resolve;
+      const reject = item && item.reject;
+      if (msg.error && msg.error !== 'success') { if (reject) reject(new Error(msg.error)); }
+      else if (resolve) resolve(msg.data);
       return;
     }
     if (msg.event === 'property-change') {
@@ -1242,11 +1380,22 @@ class MpvPlayer extends EventEmitter {
     const request_id = this._reqId++;
     const payload = JSON.stringify({ command: cmdArr, request_id }) + '\n';
     return new Promise((resolve, reject) => {
-      this._pending.set(request_id, { resolve, reject });
-      try { this.sock.write(payload); } catch (e) { this._pending.delete(request_id); reject(e); }
-      setTimeout(() => {
-        if (this._pending.has(request_id)) { this._pending.delete(request_id); reject(new Error('mpv cmd timeout')); }
-      }, 4000);
+      /* 3.7.0 BUG-MPV-10：超时定时器必须随回执/写失败一起清理（原实现每条命令都留一个 4s 定时器），
+         同时把超时放宽到 8s，避免 mpv 卡顿时的慢回执被误判成失败 */
+      const item = { resolve, reject, timer: null };
+      this._pending.set(request_id, item);
+      item.timer = setTimeout(() => {
+        if (!this._pending.has(request_id)) return;
+        this._pending.delete(request_id);
+        reject(new Error('mpv cmd timeout'));
+      }, 8000);
+      try {
+        this.sock.write(payload);
+      } catch (e) {
+        this._pending.delete(request_id);
+        if (item.timer) { try { clearTimeout(item.timer); } catch (_) {} item.timer = null; }
+        reject(e);
+      }
     });
   }
 
@@ -1420,9 +1569,13 @@ class MpvPlayer extends EventEmitter {
       if (this._quitByUser || this._manualStop) return;
       // 已判定终态（同一地址 4xx）时，卡死看护/提前 EOF 都不许再拉流重试
       if (this._fatalStop) return;
+      /* 3.7.0 BUG-MPV-5：除时间冷却外必须有 in-flight 标记——断流/卡死看护/起播看护多个触发源
+         常在同一时刻先后触发，只靠 8s 冷却挡不住并发，会出现"重复取流 + 双播放" */
+      if (this._recovering) return;
       // 恢复冷却：提前 EOF 事件与卡死看护可能在同一时段先后触发，8s 内只恢复一次。
       const now = Date.now();
       if (now - (this._lastRecoverAt || 0) < 8000) return;
+      this._recovering = true;
       this._lastRecoverAt = now;
       // 记住断点（点播），file-loaded 后续播
       if (!this._isLive && typeof this._timePosVal === 'number' && this._timePosVal > 1) {
@@ -1455,6 +1608,10 @@ class MpvPlayer extends EventEmitter {
     } catch (e) {
       this._refreshing = false;
       this.emit('log', 'reload stream failed: ' + (e && e.message));
+    } finally {
+      /* 3.7.0 BUG-MPV-5：无论成功/失败/提前 return 都要清掉 in-flight 标记，否则后续断流再也不恢复 */
+      this._recovering = false;
+      this._refreshing = false;
     }
   }
 
@@ -1940,13 +2097,16 @@ class MpvPlayer extends EventEmitter {
     this._ownerTries = 0;
     const tick = () => {
       try {
+        /* 3.7.0 BUG-MPV-12：重试链必须能被 stop()/destroy() 打断，_ownerTimer 已存为实例字段 */
         if (this._dead || this._ownerOk) return;
         if (this.proc && this.proc.pid) {
           requestOwner(this.proc.pid, this._ownerHwnd, (ret) => { try { this._onOwnerResult(ret); } catch (_) {} });
         }
       } catch (_) {}
       if (this._ownerTries++ >= 20) return;
-      const t = setTimeout(tick, 600);
+      if (this._ownerTimer) { try { clearTimeout(this._ownerTimer); } catch (_) {} }
+      const t = setTimeout(() => { this._ownerTimer = null; tick(); }, 600);
+      this._ownerTimer = t;
       if (t.unref) t.unref();
     };
     try { tick(); } catch (_) {}
@@ -1999,6 +2159,13 @@ class MpvPlayer extends EventEmitter {
     if (this._cornerDeferTimer) { try { clearTimeout(this._cornerDeferTimer); } catch (_) {} this._cornerDeferTimer = null; }
     if (this._startupTimer) { try { clearTimeout(this._startupTimer); } catch (_) {} this._startupTimer = null; }
     if (this._revealFallback) { try { clearTimeout(this._revealFallback); } catch (_) {} this._revealFallback = null; }
+    /* 3.7.0 BUG-MPV-4：主动停止会递增自愈代际并清掉在途自愈定时器，防止 stop 后又被旧定时器拉起 */
+    this._restartGen = (this._restartGen || 0) + 1;
+    if (this._restartTimer) { try { clearTimeout(this._restartTimer); } catch (_) {} this._restartTimer = null; }
+    /* 3.7.0 BUG-MPV-12：owner 重试链必须随 stop 取消 */
+    if (this._ownerTimer) { try { clearTimeout(this._ownerTimer); } catch (_) {} this._ownerTimer = null; }
+    /* 3.7.0 BUG-MPV-5：清理断流恢复 in-flight 标记 */
+    this._recovering = false;
     try { this._stopSubStyleWatch(); } catch (_) {}
     if (this.proc && !this._dead) {
       try { this.proc.kill(); } catch (_) {}

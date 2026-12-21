@@ -198,7 +198,9 @@ async function probeLan(server, options) {
   lanProbeBusy = true;
   try {
     const list = await lan.discover();
-    const picks = list.filter((item) => item.verified);
+    /* 3.7.0 BUG-NET-7：这里只是提示"网段里有像飞牛的机器"，用 suspect；
+       verified 必须建立在与已记录锚点比对之上，不能靠对端自称 */
+    const picks = list.filter((item) => item.suspect);
     if (!picks.length) return null;
     log.info(`内网发现 ${picks.length} 台飞牛设备，等待用户在设置页确认后再直连`);
     if (!opts.silent) {
@@ -940,6 +942,9 @@ function register() {
   ipcMain.handle('app:restart', () => {
     windows.markQuitting();
     app.relaunch();
+    /* 3.7.0 BUG-STO-16：app.exit(0) 不会触发 before-quit/will-quit，节流窗口内的配置会直接丢，
+       重启前必须同步落盘一次 */
+    try { store.flushPersist(); } catch (err) { logger.warn('重启前落盘失败', err && err.message); }
     app.exit(0);
     return { ok: true };
   });
@@ -1228,7 +1233,10 @@ function register() {
             /* 3.5.3：同型号 NAS 的页面、证书 Subject 都可能完全一样，只有设备标识能区分，
                设置页要把它显示出来，用户才分得清哪台是自己的 */
             deviceId: item.deviceId || '',
+            /* 3.7.0 BUG-NET-7：verified 只在命中已记录锚点时为真；
+               仅凭证书自称的候选只是 suspect，界面不能显示成"已验证" */
             verified: !!item.verified,
+            suspect: !!item.suspect,
             hostName: hw.hostName,
             hwidState: hw.hwidState
           };
@@ -1427,25 +1435,71 @@ function register() {
   });
 
   // 当前活动设备的凭据，供客页登录表单自动填充
-  ipcMain.handle('vault:active', () => {
+  /* 3.7.0 BUG-SEC-1：凭据只回给「活动服务器自己」的页面。此前无条件返回，
+     任何在访客页里被加载的第三方 http(s) 页面都能通过 vault:active 拿到 NAS 账号密码 */
+  const originOf = (raw) => {
+    try {
+      const parsed = new URL(String(raw || ''));
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.origin : '';
+    } catch (err) {
+      return '';
+    }
+  };
+  const serverOrigin = (server) => {
+    if (!server) return '';
+    for (const raw of [server.url, server.lanUrl, server.activeUrl]) {
+      const origin = originOf(raw);
+      if (origin) return origin;
+    }
+    return '';
+  };
+  const senderOrigin = (event) => {
+    try {
+      if (event && event.senderFrame && event.senderFrame.url) return originOf(event.senderFrame.url);
+      if (event && event.sender && event.sender.getURL) return originOf(event.sender.getURL());
+    } catch (err) { /* ignore */ }
+    return '';
+  };
+  /* 3.7.0 BUG-SEC-1：同一台设备可能同时配置公网 url 与内网 lanUrl，
+     自动填充要认这组 origin 中的任意一个，而不是只认第一个 */
+  const serverOrigins = (server) => {
+    const out = [];
+    if (!server) return out;
+    for (const raw of [server.url, server.lanUrl, server.activeUrl]) {
+      const origin = originOf(raw);
+      if (origin && out.indexOf(origin) < 0) out.push(origin);
+    }
+    return out;
+  };
+  ipcMain.handle('vault:active', (event) => {
     const active = store.activeServer();
     if (!active || !active.id) return { ok: true, serverId: '', value: { username: '', password: '' } };
-    return { ok: true, serverId: active.id, value: store.vaultGet(active.id) };
+    const expected = serverOrigin(active);
+    const allowed = serverOrigins(active);
+    const actual = senderOrigin(event);
+    if (!allowed.length || !actual || allowed.indexOf(actual) < 0) {
+      return { ok: false, error: '来源页面不是当前服务器，已拒绝提供登录凭据', serverId: '', value: { username: '', password: '' } };
+    }
+    return { ok: true, serverId: active.id, origin: expected, origins: allowed, value: store.vaultGet(active.id) };
   });
 
   /* ---------------- 设置 ---------------- */
   ipcMain.handle('settings:get', () => store.getSettings());
 
   /* 设置变更后把播放相关开关同步给所有已打开的页面，免去重载 */
-  const pushGuestConfig = () => {
+  /* 3.7.0 BUG-REN-4：播放设置载荷抽成公共函数，供"推送"和"页面异步拉取"两处复用 */
+  const guestConfigPayload = () => {
     const cfg = store.getSettings();
-    const payload = {
+    return {
       alwaysUseMpv: cfg.alwaysUseMpv === true,
       mpvEnabled: cfg.mpvEnabled !== false,
       titlebarMode: cfg.titlebarMode || 'off',
       titlebarHeight: Number(cfg.titlebarHeight) || 36,
       sniffFallback: cfg.sniffFallback !== false
     };
+  };
+  const pushGuestConfig = () => {
+    const payload = guestConfigPayload();
     try {
       for (const guest of webContents.getAllWebContents()) {
         if (guest.isDestroyed()) continue;
@@ -1457,6 +1511,10 @@ function register() {
   ipcMain.handle('settings:patch', (event, patch) => {
     const safe = pickSettingsPatch(patch);
     const next = store.patchSettings(safe);
+    /* 3.7.0 BUG-STO-2：节流窗口内立即同步落盘并把结果带回渲染层，
+       否则磁盘只读/写满时用户看到的仍是"已保存"，实际配置一条都没写进去 */
+    const saved = store.flushPersist();
+    if (!saved) logger.error('设置写入磁盘失败，已回落为未保存状态', Object.keys(safe).join(','));
     if (safe.theme) nativeTheme.themeSource = safe.theme;
     broadcast('settings:changed', next);
     /* 内网直连开关变化：丢掉旧的探测结果，让当前设备按新策略重新选路 */
@@ -1478,6 +1536,8 @@ function register() {
       lock.restartIdleWatch();
       windows.refreshTray();
     }
+    /* 3.7.0 BUG-STO-2：saved 字段回传落盘结果，渲染层据此提示"未保存" */
+    if (!saved) return { ...next, saved: false };
     return next;
   });
 
@@ -2046,6 +2106,9 @@ function register() {
 
   ipcMain.handle('apps:save-icon', (event, appId, dataUrl) => applink.saveIcon(appId, dataUrl));
 
+  /* 3.7.0 BUG-STO-8：图标改为按应用单独取，列表里不再内联 base64 */
+  ipcMain.handle('apps:icon', (event, appId) => applink.readIcon(appId));
+
   ipcMain.handle('apps:remove', (event, appId) => applink.removeApp(appId));
 
   ipcMain.handle('apps:pick-icon', async (event, appId) => {
@@ -2131,15 +2194,11 @@ function register() {
 
   /* 内置播放器接管/释放时，让页面自己的 <video> 暂停或恢复，避免两份声音 */
   /* guest 预加载脚本启动时同步一次播放设置，之后随设置变更实时下发 */
+  /* 3.7.0 BUG-REN-4：改为异步拉取（invoke）。原同步 sendSync 会让渲染进程阻塞等主进程返回，
+     主进程繁忙（扫描/探测/落盘）时页面首帧被卡住。保留旧 sync 通道以兼容热更新的旧 preload */
+  ipcMain.handle('guest:config-get', () => guestConfigPayload());
   ipcMain.on('guest:config-sync', (event) => {
-    const cfg = store.getSettings();
-    event.returnValue = {
-      alwaysUseMpv: cfg.alwaysUseMpv === true,
-      mpvEnabled: cfg.mpvEnabled !== false,
-      titlebarMode: cfg.titlebarMode || 'off',
-      titlebarHeight: Number(cfg.titlebarHeight) || 36,
-      sniffFallback: cfg.sniffFallback !== false
-    };
+    event.returnValue = guestConfigPayload();
   });
 
   ipcMain.handle('mpv:hold-guest', (event, guestId, hold) => {

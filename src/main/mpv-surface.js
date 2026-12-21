@@ -171,6 +171,12 @@ class MpvSurface {
     this._spawnGeo = null;        // 本次真正交给 mpv --geometry 的矩形（已换算）
     this._macCalibPromise = null;
     this._restartTimer = null;
+    /* 3.7.0 BUG-MPV-9：几何跟随/追赶/圆角/微抖这几类延时任务的句柄都存为实例字段，destroy() 才能统一清理 */
+    this._geoTrailTimer = null;
+    this._chaseTimer = null;
+    this._cornerTimer = null;
+    this._jiggleTimer = null;
+    this._ipcReadyRelease = null;
     this._restarting = false;
     this._sigAt = 0;
     this._lastPlay = null;
@@ -477,9 +483,13 @@ class MpvSurface {
     return (async () => {
       for (let i = 0; i < 14; i++) {
         await new Promise((r) => setTimeout(r, i === 0 ? 220 : 180));
+        /* 3.7.0 BUG-MPV-15：销毁后必须立即退出测量循环，否则仍去 AppleScript 量一个已关闭的窗口，
+           还可能把"量不到/量到 -32000"的结果回写进校准常量，污染后续启动 */
+        if (this._dead) return null;
         const pid = this.player && this.player.proc && this.player.proc.pid;
         if (!pid) continue;
         const r = await __macWindowRectByPid(pid);
+        if (this._dead) return null;
         if (r) return r;
       }
       return null;
@@ -683,7 +693,10 @@ class MpvSurface {
         const vt = setTimeout(() => { try { this._macVerify('restart'); } catch (_) {} }, 1300);
         if (vt.unref) vt.unref();
       };
-      if (this.player.connected) release(); else this.player.once('ipc-ready', release);
+      /* 3.7.0 BUG-MPV-9：release 监听必须记在实例上，destroy() 才能摘掉，
+         否则 once 残留到下一个播放器实例上，或在 surface 已销毁后仍去改几何 */
+      if (this.player.connected) { this._ipcReadyRelease = null; release(); }
+      else { this._ipcReadyRelease = release; this.player.once('ipc-ready', release); }
       const guard = setTimeout(() => { this._restarting = false; }, 9000);
       if (guard.unref) guard.unref();
     }, 160);
@@ -820,7 +833,9 @@ class MpvSurface {
             const jig = { x: geo.x, y: geo.y, width: Math.round(geo.width) + 1, height: geo.height };
             try { this.player.setGeometry(jig); } catch (_) {}
             const self = this;
-            const t = setTimeout(() => { try { if (!self._dead) self.player.setGeometry(geo); } catch (_) {} }, 40);
+            if (this._jiggleTimer) { try { clearTimeout(this._jiggleTimer); } catch (_) {} }
+            const t = setTimeout(() => { self._jiggleTimer = null; try { if (!self._dead) self.player.setGeometry(geo); } catch (_) {} }, 40);
+            this._jiggleTimer = t;
             if (t.unref) t.unref();
             __mk('macdiag.mpv.follow.jiggle', { from: this._lastPosKey, to: posKey });
           }
@@ -833,6 +848,8 @@ class MpvSurface {
     const wait = Math.max(8, 24 - (now - this._geoLastAt));
     this._geoTrailTimer = setTimeout(() => {
       this._geoTrailTimer = null;
+      /* 3.7.0 BUG-MPV-11：销毁后不得再向已停止的播放器下发几何 */
+      if (this._dead) return;
       const g = this._geoWant;
       if (!g) return;
       this._geoLastAt = Date.now();
@@ -866,6 +883,8 @@ class MpvSurface {
     this._chasing = true;
     const tick = () => {
       this._chaseTimer = null;
+      /* 3.7.0 BUG-MPV-9：销毁后停止追帧，避免对已停止的播放器持续下发几何 */
+      if (this._dead) { this._chasing = false; return; }
       try { this._applyGeometry(); } catch (_) {}
       left -= 1;
       if (left > 0) {
@@ -1370,6 +1389,18 @@ class MpvSurface {
     try { if (this._macCalibTimer) { clearTimeout(this._macCalibTimer); this._macCalibTimer = null; } } catch (_) {}
     try { if (this._pollTimer) { clearInterval(this._pollTimer); this._pollTimer = null; } } catch (_) {}
     try { if (this._dockTimer) { clearInterval(this._dockTimer); this._dockTimer = null; } } catch (_) {}
+    /* 3.7.0 BUG-MPV-9：几何跟随/追赶/圆角重裁的定时器与 ipc-ready 的 once 监听都要清，
+       否则 surface 已销毁，回调仍在向一个停止的播放器下发几何，或把 release 挂到下一个实例上 */
+    try { if (this._geoTrailTimer) { clearTimeout(this._geoTrailTimer); this._geoTrailTimer = null; } } catch (_) {}
+    try { if (this._chaseTimer) { clearTimeout(this._chaseTimer); this._chaseTimer = null; } } catch (_) {}
+    try { if (this._cornerTimer) { clearTimeout(this._cornerTimer); this._cornerTimer = null; } } catch (_) {}
+    try { if (this._jiggleTimer) { clearTimeout(this._jiggleTimer); this._jiggleTimer = null; } } catch (_) {}
+    try {
+      if (this._ipcReadyRelease && this.player && typeof this.player.removeListener === 'function') {
+        this.player.removeListener('ipc-ready', this._ipcReadyRelease);
+      }
+      this._ipcReadyRelease = null;
+    } catch (_) {}
     try {
       if (this.parent && !this.parent.isDestroyed()) {
         this.parent.removeListener('move', this._moveHandler);
@@ -1394,6 +1425,9 @@ class MpvSurface {
       }
     } catch (_) {}
     try { this.player.stop(); } catch (_) {}
+    /* 3.7.0 BUG-MPV-9：player 由本 surface 独占创建，销毁时一并摘掉它身上的匿名监听
+       （user-closed / first-frame / loaded / owner-attached 等），否则反复开关播放会持续累积 */
+    try { if (this.player && typeof this.player.removeAllListeners === 'function') this.player.removeAllListeners(); } catch (_) {}
   }
 }
 

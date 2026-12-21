@@ -1,10 +1,11 @@
 'use strict';
 
 const path = require('node:path');
-const { app, BrowserWindow, Tray, Menu, nativeImage, screen, shell, nativeTheme } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, screen, shell, nativeTheme, dialog } = require('electron');
 const store = require('./store');
 const tabs = require('./tabs');
 const lock = require('./lock');
+const log = require('./logger').create('windows');
 
 const RENDERER_DIR = path.join(__dirname, '..', 'renderer');
 const PRELOAD_DIR = path.join(__dirname, '..', 'preload');
@@ -38,6 +39,27 @@ function allWindows() {
   return BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed());
 }
 
+/* 3.7.0 BUG-IPC-8：退出时被隐藏（托盘 / 关闭到托盘 / 老板键）的窗口不会被 close 流程带走，
+   它们仍持有渲染进程与 webRequest 回调，进程因此可能迟迟退不掉。这里显式销毁。 */
+function destroyAllWindows() {
+  let count = 0;
+  for (const win of allWindows()) {
+    try {
+      win.destroy();
+      count += 1;
+    } catch (err) { /* 已销毁或正在销毁，忽略 */ }
+  }
+  mainWin = null;
+  connectWin = null;
+  settingsWin = null;
+  downloadsWin = null;
+  updateWin = null;
+  liveWin = null;
+  logsWin = null;
+  appsWin = null;
+  return count;
+}
+
 function basePrefs(extra) {
   return Object.assign({
     preload: path.join(PRELOAD_DIR, 'shell.js'),
@@ -48,23 +70,105 @@ function basePrefs(extra) {
   }, extra || {});
 }
 
+/* 3.7.0 BUG-IPC-6：窗口尺寸必须收敛到显示器工作区。
+   原实现只对宽高做下限保护，保存值被改坏（超大、负数、NaN）时会原样交给 BrowserWindow，
+   开出一个比屏幕还大的窗口，用户既看不到标题栏也无法拖回来。 */
 function safeBounds(saved) {
-  const width = Math.max(960, Math.round(saved.width || 1360));
-  const height = Math.max(600, Math.round(saved.height || 860));
-  const result = { width, height };
-  if (typeof saved.x === 'number' && typeof saved.y === 'number') {
-    const displays = screen.getAllDisplays();
-    const visible = displays.some((display) => {
+  const source = saved || {};
+  const displays = screen.getAllDisplays();
+  const primary = screen.getPrimaryDisplay() || { workArea: { x: 0, y: 0, width: 1280, height: 800 } };
+  const hasPoint = Number.isFinite(source.x) && Number.isFinite(source.y);
+  const target = hasPoint
+    ? displays.find((display) => {
       const area = display.workArea;
-      return saved.x >= area.x - 40 && saved.y >= area.y - 40
-        && saved.x < area.x + area.width - 80 && saved.y < area.y + area.height - 80;
-    });
-    if (visible) {
-      result.x = saved.x;
-      result.y = saved.y;
-    }
+      return source.x >= area.x - 40 && source.y >= area.y - 40
+        && source.x < area.x + area.width - 80 && source.y < area.y + area.height - 80;
+    })
+    : null;
+  const workArea = (target || primary).workArea;
+  const width = Math.min(Math.max(960, Math.round(Number(source.width) || 1360)), Math.max(960, workArea.width));
+  const height = Math.min(Math.max(600, Math.round(Number(source.height) || 860)), Math.max(600, workArea.height));
+  const result = { width, height };
+  if (target) {
+    result.x = source.x;
+    result.y = source.y;
   }
   return result;
+}
+
+/* 3.7.0 BUG-IPC-1：普通窗口同样需要崩溃与加载失败兜底。
+   原实现只在主窗口上挂了业务逻辑，设置/下载/直播这些窗口的渲染进程挂掉后
+   只会留下一个白屏窗口：不提示、不自愈、也退不出去。这里统一挂载：
+   渲染进程异常 → 提示用户后重载；主框架加载失败 → 自动重试有限次数；
+   连续失败超过阈值则只提示关闭，避免无限重载把 CPU 打满。 */
+const GUARD_RETRY_LIMIT = 2;
+
+function guardWindow(win, label) {
+  if (!win || win.isDestroyed()) return win;
+  const tag = label || 'window';
+  let crashCount = 0;
+  let failCount = 0;
+
+  const askReload = (title, message, detail) => {
+    if (win.isDestroyed()) return;
+    try {
+      dialog.showMessageBox(win, {
+        type: 'warning',
+        title,
+        message,
+        detail: detail || '',
+        buttons: ['重新加载', '关闭窗口'],
+        defaultId: 0,
+        cancelId: 1
+      }).then((res) => {
+        if (win.isDestroyed()) return;
+        if (res && res.response === 0) win.reload();
+        else win.close();
+      }).catch(() => { /* 用户直接关掉弹窗时保持现状 */ });
+    } catch (err) { /* 无法弹窗时至少有日志 */ }
+  };
+
+  try {
+    win.webContents.on('render-process-gone', (event, details) => {
+      crashCount += 1;
+      const reason = (details && details.reason) || 'unknown';
+      log.error('渲染进程异常退出', { window: tag, reason, crashCount });
+      if (win.isDestroyed()) return;
+      if (crashCount > GUARD_RETRY_LIMIT) {
+        try {
+          dialog.showMessageBox(win, {
+            type: 'error',
+            title: '界面已停止运行',
+            message: '该窗口界面连续异常退出，已停止自动重载。',
+            detail: '原因：' + reason + '\n关闭该窗口后重新打开即可恢复。',
+            buttons: ['关闭窗口']
+          }).then(() => {
+            if (!win.isDestroyed()) win.close();
+          }).catch(() => { /* ignore */ });
+        } catch (err) { /* ignore */ }
+        return;
+      }
+      askReload('界面异常', '该窗口界面刚刚异常退出，是否重新加载？', '原因：' + reason);
+    });
+    win.webContents.on('did-fail-load', (event, code, desc, url, isMainFrame) => {
+      /* -3 = ERR_ABORTED：用户或页面主动中止，属于正常流程 */
+      if (!isMainFrame || code === -3) return;
+      failCount += 1;
+      log.error('页面加载失败', { window: tag, code, desc, url, failCount });
+      if (win.isDestroyed()) return;
+      if (failCount > GUARD_RETRY_LIMIT) {
+        askReload('页面无法加载', '页面多次加载失败，是否重新加载？', (desc || '') + ' (' + code + ')');
+        return;
+      }
+      setTimeout(() => {
+        if (win.isDestroyed()) return;
+        try { win.reload(); } catch (err) { /* ignore */ }
+      }, 1500);
+    });
+  } catch (err) {
+    log.warn('窗口兜底挂载失败', err && err.message);
+  }
+  return win;
 }
 
 function scheduleStateSave() {
@@ -128,11 +232,17 @@ function createMain() {
   }, appearance));
 
   tabs.setMainWindow(mainWin);
-  mainWin.loadFile(path.join(RENDERER_DIR, 'shell.html'));
+  const win = mainWin;
+  guardWindow(win, 'main');
+  win.loadFile(path.join(RENDERER_DIR, 'shell.html'));
 
-  mainWin.once('ready-to-show', () => {
-    if (saved.maximized) mainWin.maximize();
-    mainWin.show();
+  /* 3.7.0 BUG-IPC-2：回调里只用本窗口的局部引用，不再读模块级 mainWin。
+     主窗口关闭后重建、或连接窗口先登场再建主窗口时，mainWin 可能已指向别的实例，
+     maximize()/show() 就会打到错误的窗口上。 */
+  win.once('ready-to-show', () => {
+    if (win.isDestroyed()) return;
+    if (saved.maximized) win.maximize();
+    win.show();
     /* 主窗口一旦登场就收起连接窗口：避免任何入口（托盘单击、托盘菜单、快捷方式）把「连接界面 + 主界面」同时留在屏幕上 */
     const pending = getConnect();
     if (pending && !pending.isDestroyed()) {
@@ -228,6 +338,7 @@ function createConnect(parent) {
     parent: parent && !parent.isDestroyed() ? parent : undefined,
     webPreferences: basePrefs()
   });
+  guardWindow(connectWin, 'connect');
   connectWin.loadFile(path.join(RENDERER_DIR, 'connect.html'));
   connectWin.once('ready-to-show', () => {
     connectWin.show();
@@ -298,6 +409,7 @@ function createSettings(parent, panel, autoCheck) {
     autoHideMenuBar: true,
     webPreferences: basePrefs()
   });
+  guardWindow(settingsWin, 'settings');
   if (panel) settingsWin.loadFile(path.join(RENDERER_DIR, 'settings.html'), { hash: panel });
   else settingsWin.loadFile(path.join(RENDERER_DIR, 'settings.html'));
   focusSettingsPanel(settingsWin, panel, autoCheck);
@@ -334,6 +446,7 @@ function createUpdate(parent) {
     autoHideMenuBar: true,
     webPreferences: basePrefs()
   });
+  guardWindow(updateWin, 'update');
   updateWin.loadFile(path.join(RENDERER_DIR, 'update.html'));
   updateWin.once('ready-to-show', () => updateWin.show());
   updateWin.on('closed', () => {
@@ -365,6 +478,7 @@ function createDownloads(parent) {
     autoHideMenuBar: true,
     webPreferences: basePrefs()
   });
+  guardWindow(downloadsWin, 'downloads');
   downloadsWin.loadFile(path.join(RENDERER_DIR, 'downloads.html'));
   downloadsWin.once('ready-to-show', () => downloadsWin.show());
   downloadsWin.on('closed', () => {
@@ -392,6 +506,7 @@ function createLive(parent) {
     autoHideMenuBar: true,
     webPreferences: basePrefs({ backgroundThrottling: false })
   });
+  guardWindow(liveWin, 'live');
   liveWin.loadFile(path.join(RENDERER_DIR, 'live.html'));
   liveWin.once('ready-to-show', () => liveWin.show());
   liveWin.on('closed', () => {
@@ -419,6 +534,7 @@ function createLogs(parent) {
     autoHideMenuBar: true,
     webPreferences: basePrefs({ backgroundThrottling: false })
   });
+  guardWindow(logsWin, 'logs');
   logsWin.loadFile(path.join(RENDERER_DIR, 'logs.html'));
   logsWin.once('ready-to-show', () => logsWin.show());
   logsWin.on('closed', () => {
@@ -446,6 +562,7 @@ function createApps(parent) {
     autoHideMenuBar: true,
     webPreferences: basePrefs({ backgroundThrottling: false })
   });
+  guardWindow(appsWin, 'apps');
   appsWin.loadFile(path.join(RENDERER_DIR, 'apps.html'));
   appsWin.once('ready-to-show', () => appsWin.show());
   appsWin.on('closed', () => {
@@ -621,9 +738,16 @@ function isTrayMenu(win) {
 
 /* 其它窗口（主窗口、设置页等）拿到焦点时收起托盘菜单；
    托管这个判断是因为菜单窗口若抢不到焦点，就不会触发自身的 blur */
-app.on('browser-window-focus', (event, win) => {
-  if (trayMenuReady && trayMenuWin && win !== trayMenuWin) closeTrayMenu();
-});
+/* 3.7.0 BUG-IPC-7：模块级 app.on 必须去重。
+   模块被重复加载（热重载、测试里清缓存重 require）时，同一个事件会叠加多份监听，
+   每多一份就多一次 closeTrayMenu / 事件广播。用挂在 app 上的 Symbol 标记保证只挂一次。 */
+const FOCUS_HOOK_FLAG = Symbol.for('fnos.windows.focusHook');
+if (!app[FOCUS_HOOK_FLAG]) {
+  app[FOCUS_HOOK_FLAG] = true;
+  app.on('browser-window-focus', (event, win) => {
+    if (trayMenuReady && trayMenuWin && win !== trayMenuWin) closeTrayMenu();
+  });
+}
 
 function getMain() {
   return mainWin && !mainWin.isDestroyed() ? mainWin : null;
@@ -664,7 +788,7 @@ module.exports = {
   createLogs, createApps,
   ensureTray, refreshTray, bindLockHooks, hideAll, showAll,
   openTrayMenuWindow, placeTrayMenu, closeTrayMenu, isTrayMenu,
-  allWindows, getMain, getConnect, getSettings, getDownloads, getUpdate, getLive,
+  allWindows, destroyAllWindows, getMain, getConnect, getSettings, getDownloads, getUpdate, getLive,
   getLogs: () => logsWin, getApps: () => appsWin,
   markQuitting, isQuitting, iconPath, safeBounds
 };

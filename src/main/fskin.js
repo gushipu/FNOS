@@ -49,6 +49,19 @@ function skinsDir() {
   return dir;
 }
 
+/* 3.7.0 BUG-SEC-4：皮肤 id 直接参与拼路径，必须白名单化，并断言解析后的落点仍在皮肤目录内，
+   否则 ../../config 之类的 id 可以越权删除任意可写文件 */
+const SKIN_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+function safeSkinFile(id) {
+  const key = String(id == null ? '' : id);
+  if (!SKIN_ID_RE.test(key)) return '';
+  const dir = path.resolve(skinsDir());
+  const file = path.resolve(dir, key + '.fskin');
+  if (path.dirname(file) !== dir) return '';
+  return file;
+}
+
 function sanitize(source) {
   const out = {};
   for (const key of TOKENS) {
@@ -56,6 +69,17 @@ function sanitize(source) {
     if (typeof value !== 'string') continue;
     if (value.length > 400) continue;
     if (/[;{}<>]/.test(value)) continue;
+    /* 3.7.0 BUG-SEC-8：url() 只允许 data: 与包内相对路径，禁止一切带协议的远程外链，
+       避免皮肤变成"打开即上报"的追踪信标 */
+    const urls = value.match(/url\([^)]*\)/gi) || [];
+    let external = false;
+    for (const item of urls) {
+      const inner = item.slice(4, -1).trim().replace(/^['"]/, '').replace(/['"]$/, '').trim();
+      if (!inner) continue;
+      if (/^data:/i.test(inner)) continue;
+      if (/^[a-z][a-z0-9+.-]*:/i.test(inner) || /^\/\//.test(inner)) { external = true; break; }
+    }
+    if (external) continue;
     out[key] = value;
   }
   return out;
@@ -73,7 +97,15 @@ function normalize(raw, fallbackId) {
     author: String(pack.author || '未知').slice(0, 40),
     version: String(pack.version || '1.0').slice(0, 16),
     blur: !!pack.blur,
-    wallpaper: typeof pack.wallpaper === 'string' && /^(data:image\/|https?:\/\/)/i.test(pack.wallpaper) ? pack.wallpaper : '',
+    /* 3.7.0 BUG-SEC-8：壁纸只接受内嵌 data: 图片或包内相对路径，禁止 http(s) 与 // 外链 */
+    wallpaper: (() => {
+      const value = typeof pack.wallpaper === 'string' ? pack.wallpaper.trim() : '';
+      if (!value || value.length > 400) return '';
+      if (/[;{}<>]/.test(value)) return '';
+      if (/^data:image\//i.test(value)) return value;
+      if (/^[a-z][a-z0-9+.-]*:/i.test(value) || /^\/\//.test(value) || /^\//.test(value)) return '';
+      return value;
+    })(),
     tokens: { light, dark }
   };
 }
@@ -87,15 +119,44 @@ function readPackFile(file) {
   }
 }
 
+/* 3.7.0 BUG-STO-6：皮肤文件解析结果按 mtime+size 缓存，避免每次打开设置页/重建托盘
+   都把全部 .fskin 同步读一遍、解析一遍 */
+const packCache = new Map();
+
+function loadPack(file) {
+  let stat = null;
+  try {
+    stat = fs.statSync(file);
+  } catch (err) {
+    packCache.delete(file);
+    return null;
+  }
+  const hit = packCache.get(file);
+  if (hit && hit.mtimeMs === stat.mtimeMs && hit.size === stat.size) return hit.pack;
+  const pack = readPackFile(file);
+  if (!pack) {
+    packCache.delete(file);
+    return null;
+  }
+  packCache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, pack });
+  return pack;
+}
+
+function skinFiles() {
+  try {
+    return fs.readdirSync(skinsDir()).filter((name) => /\.fskin$/i.test(name));
+  } catch (err) {
+    return [];
+  }
+}
+
 function list() {
   const rows = BUILTIN.map((item) => ({ id: item.id, name: item.name, author: item.author, builtin: true }));
-  let files = [];
-  try {
-    files = fs.readdirSync(skinsDir()).filter((name) => /\.fskin$/i.test(name));
-  } catch (err) { files = []; }
-  for (const name of files) {
-    const pack = readPackFile(path.join(skinsDir(), name));
-    if (pack) rows.push({ id: pack.id, name: pack.name, author: pack.author, builtin: false, file: path.join(skinsDir(), name) });
+  const dir = skinsDir();
+  for (const name of skinFiles()) {
+    const file = path.join(dir, name);
+    const pack = loadPack(file);
+    if (pack) rows.push({ id: pack.id, name: pack.name, author: pack.author, builtin: false, file });
   }
   const current = store.getSettings().skinId || 'default';
   return { skins: rows, current };
@@ -105,13 +166,11 @@ function resolve(id) {
   const key = String(id || 'default');
   const builtin = BUILTIN.find((item) => item.id === key);
   if (builtin) return builtin;
-  try {
-    const files = fs.readdirSync(skinsDir()).filter((name) => /\.fskin$/i.test(name));
-    for (const name of files) {
-      const pack = readPackFile(path.join(skinsDir(), name));
-      if (pack && pack.id === key) return pack;
-    }
-  } catch (err) { /* ignore */ }
+  const dir = skinsDir();
+  for (const name of skinFiles()) {
+    const pack = loadPack(path.join(dir, name));
+    if (pack && pack.id === key) return pack;
+  }
   return BUILTIN[0];
 }
 
@@ -146,14 +205,38 @@ async function importPack(win) {
   const file = result.filePaths[0];
   const pack = readPackFile(file);
   if (!pack) return { ok: false, error: '皮肤包格式无效，需为包含 tokens 的 .fskin(JSON) 文件' };
-  const dest = path.join(skinsDir(), pack.id + '.fskin');
+  const originalId = pack.id;
+  let dest = safeSkinFile(pack.id);
+  if (!dest) return { ok: false, error: '皮肤包 id 非法，仅允许字母、数字、下划线与短横线' };
+  /* 3.7.0 BUG-STO-5：同名皮肤不再静默覆盖，自动加序号另存，原皮肤保持可用 */
+  let renamed = false;
+  if (fs.existsSync(dest)) {
+    for (let index = 2; index < 100; index += 1) {
+      const candidate = safeSkinFile(`${originalId}-${index}`);
+      if (candidate && !fs.existsSync(candidate)) {
+        pack.id = `${originalId}-${index}`;
+        dest = candidate;
+        renamed = true;
+        break;
+      }
+    }
+    if (!renamed) return { ok: false, error: '同名皮肤过多，请先删除旧皮肤再导入' };
+  }
   try {
-    fs.copyFileSync(file, dest);
+    /* id 可能被改写，落盘内容以改写后的 id 为准，避免文件名与包内 id 不一致 */
+    if (renamed) {
+      const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+      raw.id = pack.id;
+      fs.writeFileSync(dest, JSON.stringify(raw, null, 2), 'utf8');
+    } else {
+      fs.copyFileSync(file, dest);
+    }
+    packCache.delete(dest);
   } catch (err) {
     return { ok: false, error: '写入皮肤目录失败：' + ((err && err.message) || '') };
   }
   log.info('皮肤已导入', dest);
-  return { ok: true, skin: { id: pack.id, name: pack.name, author: pack.author }, list: list() };
+  return { ok: true, skin: { id: pack.id, name: pack.name, author: pack.author }, renamed, list: list() };
 }
 
 async function exportPack(win) {
@@ -180,9 +263,18 @@ function remove(id) {
   const key = String(id || '');
   if (!key) return { ok: false, error: '缺少皮肤标识' };
   if (BUILTIN.some((item) => item.id === key)) return { ok: false, error: '内置皮肤不可删除' };
+  /* 3.7.0 BUG-SEC-4：id 先过白名单并断言落点在皮肤目录内，且必须确实是已导入的皮肤，
+     否则渲染层被注入后可用 ../ 删掉任意可写文件 */
+  const file = safeSkinFile(key);
+  if (!file) {
+    log.warn('拒绝删除非法皮肤标识', key);
+    return { ok: false, error: '皮肤标识非法' };
+  }
+  const known = list().skins.some((item) => !item.builtin && item.id === key);
+  if (!known) return { ok: false, error: '皮肤不存在' };
   try {
-    const file = path.join(skinsDir(), key + '.fskin');
     if (fs.existsSync(file)) fs.unlinkSync(file);
+    packCache.delete(file);
   } catch (err) {
     return { ok: false, error: '删除失败：' + ((err && err.message) || '') };
   }

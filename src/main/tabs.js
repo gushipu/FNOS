@@ -23,7 +23,12 @@ const LOGIN_FLOW_TTL = 10 * 60 * 1000;
 const OPEN_COOLDOWN = 1200;
 const registry = new Map();
 const recentOpens = new Map();
-const learnedDesktop = new Set();
+/* 3.7.0 BUG-IPC-13：学习缓存由"全局一个大 Set"改为按 origin 分区，避免跨服务器串味 */
+const learnedDesktop = new Map();
+const LEARNED_LIMIT = 500;
+/* 各标签最近一次用户输入时间：强制拉回首页前要避开"用户正在操作"的窗口 */
+const lastInteraction = new Map();
+const INTERACTION_GUARD = 1500;
 
 /* 每个标签自己的「上一次拉回首页」记录：之前用单例，多标签并发时互相覆盖，
    会把别的标签学成桌面流程，导致明明该跳转的地址被永久放行。 */
@@ -63,9 +68,34 @@ function hashPath(hash) {
   return trimmed || '/';
 }
 
+/* 3.7.0 BUG-IPC-13：路由键必须带来源（origin），hash 末尾斜杠规范化后参与比较。
+   原实现只取 path+hash，多台 NAS 有同名路由时，在 A 上学到的"合法桌面路由"
+   会把 B 上的同名地址也放行，反过来又会把合法的跨模块导航弹回首页。 */
 function routeKey(url) {
   const parsed = parse(url);
-  return parsed ? `${parsed.path}${parsed.hash}` : '';
+  if (!parsed) return '';
+  const hash = String(parsed.hash || '').replace(/\/+$/, '');
+  return `${parsed.origin}${parsed.path}${hash}`;
+}
+
+/* 学习缓存按 origin 分区，互不影响；单分区到上限只清该分区 */
+function learnedHas(url) {
+  const parsed = parse(url);
+  if (!parsed) return false;
+  const bucket = learnedDesktop.get(parsed.origin);
+  return Boolean(bucket && bucket.has(routeKey(url)));
+}
+
+function learnedAdd(url) {
+  const parsed = parse(url);
+  if (!parsed) return;
+  let bucket = learnedDesktop.get(parsed.origin);
+  if (!bucket) {
+    bucket = new Set();
+    learnedDesktop.set(parsed.origin, bucket);
+  }
+  if (bucket.size >= LEARNED_LIMIT) bucket.clear();
+  bucket.add(routeKey(url));
 }
 
 /** 判断地址是否属于桌面/登录流程，应留在常驻桌面标签内 */
@@ -75,7 +105,7 @@ function staysOnDesktop(targetUrl, baseUrl) {
   if (!target || !base) return false;
   if (target.origin !== base.origin) return false;
 
-  if (learnedDesktop.has(routeKey(targetUrl))) return true;
+  if (learnedHas(targetUrl)) return true;
 
   if (DESKTOP_PATHS.has(target.path) && !hashPath(target.hash)) return true;
 
@@ -161,9 +191,9 @@ function restoreDesktop(contents, info) {
   const id = contents.id;
   const prev = lastRestore.get(id);
   if (key && prev && key === prev.key && now - prev.at < 5000) {
-    /* 3.6.2：学习型判定缓存，只用于加速，到上限直接清空重学，避免长期累积 */
-    if (learnedDesktop.size >= 500) learnedDesktop.clear();
-    learnedDesktop.add(key);
+    /* 3.6.2：学习型判定缓存，只用于加速
+       3.7.0 BUG-IPC-13：按 origin 分区登记，到上限只清该分区，不影响其它服务器 */
+    learnedAdd(current);
     return;
   }
   lastRestore.set(id, { key, at: now });
@@ -174,6 +204,13 @@ function restoreDesktop(contents, info) {
   setTimeout(() => {
     if (contents.isDestroyed()) return;
     if (staysOnDesktop(contents.getURL(), info.baseUrl)) return;
+    /* 3.7.0 BUG-IPC-13：用户刚刚还在这个标签里敲键盘/点鼠标，就不强行拉回首页。
+       原实现无条件 loadURL(baseUrl)，正在填表、上传、选目录的流程会被直接打断。 */
+    const touched = lastInteraction.get(id) || 0;
+    if (Date.now() - touched < INTERACTION_GUARD) {
+      console.warn('[tabs] 用户正在操作，跳过强制回到首页:', contents.getURL());
+      return;
+    }
     contents.loadURL(info.baseUrl).catch(() => {});
   }, 160);
 }
@@ -261,6 +298,9 @@ function attachContents(contents) {
     const info = registry.get(contents.id);
     if (info && url) info.lastUrl = url;
   };
+  /* 3.7.0 BUG-IPC-13：记录用户最后一次真实输入的时间，供"是否强行拉回首页"判断 */
+  const touchInteraction = () => lastInteraction.set(contents.id, Date.now());
+  contents.on('before-input-event', touchInteraction);
   contents.on('did-navigate', (event, url) => touchUrl(url));
   contents.on('did-navigate-in-page', (event, url) => touchUrl(url));
 
@@ -313,6 +353,7 @@ function attachContents(contents) {
 
   contents.on('destroyed', () => {
     registry.delete(contents.id);
+    lastInteraction.delete(contents.id);
   });
 }
 

@@ -114,6 +114,15 @@ async function startDownload() {
   try {
     const result = await api.app.downloadUpdate(pending.url, pending.name);
     if (result && result.ok && result.file) {
+      /* 3.7.0 BUG-BLD-1：没有官方摘要时主进程只下载不执行，界面不能再说"正在打开安装程序" */
+      if (result.manualInstall || result.verified === false) {
+        installer = '';
+        setProgress(100, '已下载（未自动安装）');
+        setStatus(`安装包已保存到：${result.file}\n官方未提供该安装包的摘要，为避免执行来源不明的程序，不会自动运行；确认来源无误后请手动双击安装。`);
+        dom.download.textContent = '重新下载';
+        dom.download.disabled = false;
+        return;
+      }
       installer = result.file;
       setProgress(100, '下载完成，正在打开安装程序…');
       setStatus('安装包已下载完成，安装向导会随即出现，按向导提示完成安装即可');
@@ -155,6 +164,15 @@ if (typeof api.app.onUpdateProgress === 'function') {
       return;
     }
     if (payload.done) {
+      /* 3.7.0 BUG-BLD-1：done 也可能代表"下载完成但按策略不自动安装"，此时必须给出人工安装指引 */
+      if (payload.manualInstall || payload.verified === false) {
+        installer = '';
+        setProgress(100, '已下载（未自动安装）');
+        setStatus(`安装包已保存到：${payload.file || '下载目录'}\n官方未提供该安装包的摘要，为避免执行来源不明的程序，不会自动运行；确认来源无误后请手动双击安装。`);
+        dom.download.textContent = '重新下载';
+        dom.download.disabled = false;
+        return;
+      }
       setProgress(100, '下载完成');
       return;
     }

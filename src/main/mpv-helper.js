@@ -272,6 +272,9 @@ function safeName(s) {
   return String(s || 'sub').replace(/[\\/:*?"<>|\r\n]+/g, '_').slice(0, 120) || 'sub';
 }
 
+/* 3.7.0 BUG-MPV-17：单个 HTTP 响应体的硬上限（32MB），超出即中断请求 */
+const HTTP_BODY_LIMIT = 32 * 1024 * 1024;
+
 function httpGet(urlStr, headers, redirects) {
   redirects = redirects || 0;
   return new Promise((resolve, reject) => {
@@ -286,7 +289,13 @@ function httpGet(urlStr, headers, redirects) {
       }
       if (res.statusCode !== 200) { res.resume(); return reject(new Error('HTTP ' + res.statusCode)); }
       const chunks = [];
-      res.on('data', (c) => chunks.push(c));
+      let got = 0;
+      /* 3.7.0 BUG-MPV-17：响应体必须有上限，恶意/异常服务端返回超大 body 会把 helper 内存打爆 */
+      res.on('data', (c) => {
+        got += c.length;
+        if (got > HTTP_BODY_LIMIT) { try { req.destroy(new Error('响应体超过上限')); } catch (_) {} return; }
+        chunks.push(c);
+      });
       res.on('end', () => {
         let buf = Buffer.concat(chunks);
         // 自动解压 gzip/deflate/br（B站弹幕 xml 等接口按 Accept-Encoding 返回压缩流）
@@ -330,7 +339,13 @@ function httpPostJson(urlStr, payload, headers) {
     }, (resp) => {
       if (resp.statusCode !== 200) { resp.resume(); return reject(new Error('HTTP ' + resp.statusCode)); }
       const chunks = [];
-      resp.on('data', (c) => chunks.push(c));
+      let got = 0;
+      /* 3.7.0 BUG-MPV-17：POST 响应体同样加上限 */
+      resp.on('data', (c) => {
+        got += c.length;
+        if (got > HTTP_BODY_LIMIT) { try { req.destroy(new Error('响应体超过上限')); } catch (_) {} return; }
+        chunks.push(c);
+      });
       resp.on('end', () => {
         let buf = Buffer.concat(chunks);
         const enc = String(resp.headers['content-encoding'] || '').toLowerCase();
@@ -596,7 +611,10 @@ async function loadSubtitlesIntoMpv(absPaths) {
   for (const f of absPaths) {
     const abs = path.resolve(f);
     // mpv sub-add：<绝对路径> select(自动选中) title
-    try { await player.command(['sub-add', abs.replace(/\//g, '\\'), 'select', path.basename(abs)]); okCount++; }
+    /* 3.7.0 BUG-MPV-6：只有在 Windows 上才把 / 换成 \；macOS/Linux 的路径就是 /，
+       无条件替换会让本地字幕必然加载失败 */
+    const subPath = process.platform === 'win32' ? abs.replace(/\//g, '\\') : abs;
+    try { await player.command(['sub-add', subPath, 'select', path.basename(abs)]); okCount++; }
     catch (e) { log('warn', 'subadd-fail', { file: abs, err: String(e && e.message || e) }); }
   }
   // 确保字幕可见
@@ -868,11 +886,22 @@ let token = '';
 function start() {
   if (server) return Promise.resolve({ port: getPort(), token });
   token = crypto.randomBytes(12).toString('hex');
-  return new Promise((resolve) => {
+  /* 3.7.0 BUG-MPV-7：原实现只有 resolve，listen 失败（端口占用/EACCES）时 Promise 永久 pending，
+     调用方 mpv-embedded 就一直等不到 helper。这里补 reject 出口 */
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const fail = (e) => {
+      if (settled) return;
+      settled = true;
+      try { if (server) { server.close(); } } catch (_) {}
+      server = null;
+      reject(e instanceof Error ? e : new Error(String(e && e.message || e || 'helper start failed')));
+    };
     server = http.createServer(async (req, res) => {
       try {
         const u = new URL(req.url, 'http://127.0.0.1');
-        if (u.searchParams.get('token') !== token) return sendJson(res, 403, { ok: false, error: 'forbidden' });
+        /* 3.7.0 BUG-MPV-17：token 用定长时间比较，避免逐字节比较泄漏出可用前缀 */
+        if (!safeTokenEqual(u.searchParams.get('token'), token)) return sendJson(res, 403, { ok: false, error: 'forbidden' });
         const route = u.pathname;
         const body = req.method === 'POST' ? await readBody(req) : {};
 
@@ -907,13 +936,27 @@ function start() {
         sendJson(res, 200, { ok: false, error: String(e && e.message || e) });
       }
     });
-    server.on('error', (e) => { log('error', 'server-error', { err: String(e && e.message || e) }); server = null; });
+    server.on('error', (e) => {
+      log('error', 'server-error', { err: String(e && e.message || e) });
+      /* 3.7.0 BUG-MPV-7：listen 阶段的错误必须 reject，运行期错误只需回收实例 */
+      fail(e);
+    });
     server.listen(0, '127.0.0.1', () => {
+      if (settled) return;
+      settled = true;
       const addr = server.address();
       log('info', 'helper-up', { port: addr && addr.port });
       resolve({ port: addr && addr.port, token });
     });
   });
+}
+
+/* 3.7.0 BUG-MPV-17：定长时间字符串比较，长度不同直接失败，避免 === 的提前返回泄漏前缀信息 */
+function safeTokenEqual(a, b) {
+  const x = Buffer.from(String(a == null ? '' : a), 'utf8');
+  const y = Buffer.from(String(b == null ? '' : b), 'utf8');
+  if (!y.length || x.length !== y.length) return false;
+  try { return crypto.timingSafeEqual(x, y); } catch (_) { return false; }
 }
 
 function getPort() { return server && server.address() ? server.address().port : 0; }

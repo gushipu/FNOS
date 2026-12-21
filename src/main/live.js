@@ -85,16 +85,89 @@ async function readTextLimited(res, controller, limit) {
   return Buffer.concat(chunks).toString('utf8');
 }
 
+/* 3.7.0 BUG-NET-9：只校验 http(s) 前缀等于把主进程的 net.fetch 变成了任意地址探测器。
+   回环、链路本地、内网网段一律要拦，除非这个主机本来就是我们记录过的 NAS（内网直播线路就是 NAS 自己）。
+   公网播放列表仍然放行，否则正常的 m3u 订阅会被误伤。 */
+const LOOPBACK_NAMES = new Set(['localhost', 'localhost.localdomain', 'ip6-localhost', 'ip6-loopback', '0.0.0.0']);
+
+function hostOfUrl(url) {
+  try {
+    return String(new URL(String(url || '')).hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+  } catch (err) {
+    return '';
+  }
+}
+
+function isPrivateHost(host) {
+  if (!host) return true;
+  if (LOOPBACK_NAMES.has(host)) return true;
+  if (/\.(localhost|local|internal|home\.arpa)$/i.test(host)) return true;
+  if (host === '::1' || host === '::') return true;
+  if (/^fe[89ab][0-9a-f]:/i.test(host)) return true;
+  if (/^f[cd][0-9a-f]{2}:/i.test(host)) return true;
+  const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4) {
+    const a = Number(v4[1]);
+    const b = Number(v4[2]);
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  return false;
+}
+
+/* 已记录的 NAS 主机：服务器列表 + 当前播放列表来源，只有这些内网地址允许访问 */
+function recordedHosts() {
+  const set = new Set();
+  const add = (url) => {
+    const host = hostOfUrl(url);
+    if (host) set.add(host);
+  };
+  try {
+    (store.listServers() || []).forEach((server) => {
+      if (!server) return;
+      add(server.url);
+      add(server.lanUrl);
+    });
+  } catch (err) { /* ignore */ }
+  try {
+    add(store.getSettings().livePlaylist);
+  } catch (err) { /* ignore */ }
+  return set;
+}
+
+function assertSafeTarget(target) {
+  let parsed = null;
+  try {
+    parsed = new URL(target);
+  } catch (err) {
+    throw new Error('播放列表地址无效');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('播放列表地址无效');
+  /* 带认证信息的地址不在这里用：凭据不该出现在播放列表请求里 */
+  if (parsed.username || parsed.password) throw new Error('播放列表地址不能携带账号密码');
+  const host = String(parsed.hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+  if (isPrivateHost(host) && !recordedHosts().has(host)) {
+    throw new Error('该地址不是已记录的 NAS 主机，已拒绝访问');
+  }
+  return target;
+}
+
 async function fetchText(url) {
   const target = String(url || '').trim();
   if (!/^https?:\/\//i.test(target)) throw new Error('播放列表地址无效');
+  assertSafeTarget(target);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT);
   try {
     const res = await net.fetch(target, {
       signal: controller.signal,
       headers: { 'User-Agent': 'FNOS/2.0 (+live)' },
-      cache: 'no-cache'
+      cache: 'no-cache',
+      /* 3.7.0 BUG-NET-9：不要把会话里的 Cookie/凭据带给目标地址 */
+      credentials: 'omit'
     });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     return await readTextLimited(res, controller);
@@ -118,10 +191,15 @@ async function probeFetch(url) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), LINE_TIMEOUT);
   try {
-    const res = await net.fetch(url, {
+    /* 3.7.0 BUG-NET-9：探针同样走主进程 net.fetch，目标必须先过白名单校验；
+       校验失败要按"这条线路不可用"返回，不能把异常抛给调用方 */
+    const target = assertSafeTarget(String(url || '').trim());
+    const res = await net.fetch(target, {
       signal: controller.signal,
       headers: { 'User-Agent': 'FNOS/3.3 (+live)' },
-      cache: 'no-cache'
+      cache: 'no-cache',
+      /* 3.7.0 BUG-NET-9：探针请求不携带任何会话凭据 */
+      credentials: 'omit'
     });
     if (!res.ok) return { ok: false, status: res.status };
     /* 探针只需要头部几行用于判断 #EXTM3U，读取上限压到 64KB */
@@ -380,13 +458,28 @@ function recordingDir() {
   return dir;
 }
 
-function saveRecording(name, base64) {
+/* 3.7.0 BUG-NET-10：录制是整段 base64 从渲染进程塞进主进程的。
+   名称不限长会撞爆路径上限，体积不限长会把主进程内存和磁盘一起吃掉，
+   再加上 writeFileSync 同步写，大录制直接把界面钉死。 */
+const RECORD_NAME_LIMIT = 60;
+const MAX_RECORDING_BYTES = 512 * 1024 * 1024;
+
+async function saveRecording(name, base64) {
   try {
     const raw = String(base64 || '');
     if (!raw) return { ok: false, error: '录制数据为空' };
-    const safeName = (String(name || '录制') + '-' + Date.now()).replace(/[\\/:*?"<>|]/g, '_');
+    const payload = raw.replace(/^data:[^,]+,/, '');
+    if (!payload || !/^[A-Za-z0-9+/=\s]+$/.test(payload)) return { ok: false, error: '录制数据格式无效' };
+    /* base64 长度按 3/4 估算字节数，先拦巨无霸再解码，避免为了判断大小先分配一次内存 */
+    const estimate = Math.floor((payload.length * 3) / 4);
+    if (estimate > MAX_RECORDING_BYTES) {
+      return { ok: false, error: '录制文件超过 512MB 上限，已取消保存' };
+    }
+    const title = String(name || '录制').trim().slice(0, RECORD_NAME_LIMIT) || '录制';
+    const safeName = (title + '-' + Date.now()).replace(/[\\/:*?"<>|]/g, '_');
     const file = path.join(recordingDir(), safeName + '.webm');
-    fs.writeFileSync(file, Buffer.from(raw.replace(/^data:[^,]+,/, ''), 'base64'));
+    /* 落盘交给异步 IO，别再让主进程同步阻塞 */
+    await fs.promises.writeFile(file, Buffer.from(payload, 'base64'));
     log.info('录制已保存', file);
     return { ok: true, file };
   } catch (err) {

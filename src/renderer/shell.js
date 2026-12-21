@@ -797,6 +797,9 @@ function closeTab(id) {
     if (tab.webContentsId) window.fnos.tabs.unregister(tab.webContentsId);
   } catch (err) { /* 忽略 */ }
   const wasActive = state.activeId === id;
+  /* 3.7.0 BUG-REN-3：关标签前先清掉该标签的加载超时定时器，
+     否则标签已经没了，25 秒后仍会弹"连接超时"的错误提示 */
+  if (tab.loadTimer) { clearTimeout(tab.loadTimer); tab.loadTimer = null; }
   if (tab.view) tab.view.remove();
   state.tabs.splice(index, 1);
   /* 内嵌播放舞台独立于标签存在，标签关掉后播放器不会跟着销毁，必须显式收掉 */
@@ -1020,6 +1023,9 @@ let mpvStageBound = false;
 let mpvStageLive = false;
 let mpvStageRow = null;
 let mpvStageTimer = null;
+/* 3.7.0 BUG-REN-1：舞台代际号——每次打开/关闭都递增，异步返回时若代际已变就丢弃结果，
+   避免"先点开 A、马上关掉"之后 A 的 embedMedia 才返回，把已关闭的舞台又标成 live（关不掉的播放器） */
+let mpvStageSeq = 0;
 
 function bindMpvStage() {
   if (mpvStageBound) return;
@@ -1075,6 +1081,8 @@ async function openMpvStage(row) {
   if (!dom.mpvStage) return false;
   bindMpvStage();
   if (mpvStageLive) closeMpvStage();
+  /* 3.7.0 BUG-REN-1：关掉旧舞台之后再取本次打开的代际 */
+  const mySeq = ++mpvStageSeq;
   const title = row.title || row.mime || '媒体流';
   dom.mpvStageTitle.textContent = title;
   dom.mpvStageBody.textContent = '正在启动内置播放器…';
@@ -1086,6 +1094,11 @@ async function openMpvStage(row) {
     rect: geo && geo.rect,
     titlebarHeight: geo && geo.titlebarHeight,
   });
+  /* 3.7.0 BUG-REN-1：等待期间已被关闭或被新的打开请求取代，本次结果作废并回收刚起的实例 */
+  if (mySeq !== mpvStageSeq) {
+    if (result && result.ok) { try { await window.fnos.mpv.embedClose(); } catch (err) { /* 忽略 */ } }
+    return false;
+  }
   if (!result || !result.ok) {
     dom.mpvStageBody.textContent = '';
     dom.mpvStage.hidden = true;
@@ -1099,6 +1112,9 @@ async function openMpvStage(row) {
 }
 
 function closeMpvStage() {
+  /* 3.7.0 BUG-REN-1：关闭即作废所有在途的打开请求（代际 +1），
+     否则在途的 openMpvStage 返回后会把 mpvStageLive 又置回 true */
+  mpvStageSeq += 1;
   clearTimeout(mpvStageTimer);
   if (mpvStageLive) {
     window.fnos.mpv.embedClose().catch(() => {});
@@ -1123,6 +1139,8 @@ async function autoEmbedVideo(info) {
   bindMpvStage();
   if (mpvStageLive) { try { await window.fnos.mpv.embedClose(); } catch (err) { /* 忽略 */ } mpvStageLive = false; }
   if (autoEmbedGuest) { window.fnos.mpv.holdGuest(autoEmbedGuest, false).catch(() => {}); autoEmbedGuest = null; }
+  /* 3.7.0 BUG-REN-1：自动接管同样要带代际，等待期间被关闭/被新请求覆盖则丢弃结果 */
+  const mySeq = ++mpvStageSeq;
   const geo = mpvStageGeometry();
   const rect = geo && geo.rect;
   if (!rect || rect.width < 80 || rect.height < 60) return false;
@@ -1135,6 +1153,11 @@ async function autoEmbedVideo(info) {
     result = await window.fnos.mpv.embed({ url: info.url, title: info.title || '', rect, titlebarHeight: geo.titlebarHeight, viewOffset: { x: 0, y: 0 } });
   } catch (err) {
     result = { ok: false, error: (err && err.message) || '启动失败' };
+  }
+  /* 3.7.0 BUG-REN-1：等待期间已被关闭或被新请求取代，回收本次启动的实例 */
+  if (mySeq !== mpvStageSeq) {
+    if (result && result.ok) { try { await window.fnos.mpv.embedClose(); } catch (err) { /* 忽略 */ } }
+    return false;
   }
   if (!result || !result.ok) {
     autoEmbedUrl = '';
@@ -1342,6 +1365,9 @@ function handleServerChanged(server) {
   state.config = { ...(state.config || {}), partition: activePartition, activeServer: server };
   state.tabs.slice().forEach((tab) => {
     try { if (tab.webContentsId) window.fnos.tabs.unregister(tab.webContentsId); } catch (err) { /* 忽略 */ }
+    /* 3.7.0 BUG-REN-3：切换服务器会整体销毁旧标签，必须先清各自加载超时定时器，
+       否则新设备已经连上，25 秒后仍会冒出旧标签的"连接超时"误报 */
+    if (tab.loadTimer) { clearTimeout(tab.loadTimer); tab.loadTimer = null; }
     if (tab.view) {
       try { tab.view.remove(); } catch (err) { /* 忽略 */ }
     }

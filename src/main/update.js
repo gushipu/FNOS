@@ -16,6 +16,15 @@ let downloading = false;
 let applying = false;
 /* P2-7 记住最近一次检查更新里各资产的官方摘要（GitHub 资产的 digest 字段），下载完成时据此校验 */
 const assetDigests = new Map();
+/* 3.7.0 BUG-SEC-7：只有「本会话下载 + 官方摘要比对通过」的安装包才允许被自动执行。
+   此前 app:open-installer 只校验路径前缀，渲染进程传任意本地 exe 就能拉起执行 */
+const verifiedInstallers = new Set();
+
+function rememberVerified(file) {
+  try {
+    verifiedInstallers.add(path.resolve(String(file || '')));
+  } catch (err) { /* ignore */ }
+}
 
 function normalizeDigest(value) {
   const raw = String(value || '').trim().toLowerCase();
@@ -331,6 +340,18 @@ function openInstaller(file) {
   const target = String(file || '').trim();
   if (!target) return { ok: false, error: '路径为空' };
   if (applying) return { ok: true, restarting: true, duplicate: true };
+  /* 3.7.0 BUG-SEC-7：执行入口只接受「本会话下载且摘要校验通过」的包。
+     任意路径的 exe 一律拒绝，避免渲染进程被注入后拿它当任意代码执行通道 */
+  let resolvedTarget = '';
+  try {
+    resolvedTarget = path.resolve(target);
+  } catch (err) {
+    return { ok: false, error: '路径非法' };
+  }
+  if (!isOwnedPackage(resolvedTarget) || !verifiedInstallers.has(resolvedTarget)) {
+    log.warn('拒绝执行未经校验的安装包', { target: resolvedTarget });
+    return { ok: false, error: '该安装包未经官方摘要校验，已阻止自动执行；请手动运行，或重新下载更新' };
+  }
   markInstallerForCleanup(target);
   if (!fs.existsSync(target)) return { ok: false, error: '安装包不存在，请重新下载' };
   try {
@@ -371,6 +392,9 @@ function openInstaller(file) {
     }
     /* 目录可写时安装器会立刻替换安装文件，应用继续运行会占用文件，主动退出让安装顺利完成 */
     try { require('./windows').markQuitting(); } catch (err) { /* ignore */ }
+    /* 3.7.0 BUG-STO-16：app.exit(0) 不触发 before-quit/will-quit，安装前先把配置写盘，
+       否则用户刚改的设置在升级后全丢 */
+    try { store.flushPersist(); } catch (err) { /* ignore */ }
     setTimeout(() => { app.exit(0); }, 1500);
     return { ok: true, restarting: true, interactive: true, dir };
   } catch (err) {
@@ -536,8 +560,21 @@ async function downloadAsset(assetUrl, filename, expectedDigest) {
             return;
           }
           if (!expectDigest) {
-            log.warn('安装包缺少官方摘要，只能记录实际哈希', { file, sha256: actualDigest });
+            /* 3.7.0 BUG-BLD-1：没有官方摘要就无法证明包没被替换，这种包绝不能自动执行。
+               下载成功照常告知用户，但只提示"手动安装"，把决定权交回用户手里 */
+            log.warn('安装包缺少官方摘要，已禁止自动执行安装', { file, sha256: actualDigest });
+            broadcast('update:progress', {
+              received, total, percent: 100, done: true, file,
+              sha256: actualDigest, verified: false, manualInstall: true,
+              error: '官方未提供该安装包的摘要，已下载但不会自动安装；确认来源无误后请手动运行安装包'
+            });
+            finish({
+              ok: true, file, sha256: actualDigest, verified: false, manualInstall: true,
+              error: '官方未提供该安装包的摘要，已下载但不会自动安装；确认来源无误后请手动运行安装包'
+            });
+            return;
           }
+          rememberVerified(file);
           log.info('安装包下载完成', { file, verified: Boolean(expectDigest && actualDigest) });
           broadcast('update:progress', {
             received, total, percent: 100, done: true, file,

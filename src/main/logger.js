@@ -1,13 +1,17 @@
 'use strict';
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { app } = require('electron');
 
 const MAX_FILES = 7;
+/* 3.7.0 BUG-STO-3：日志读取只允许从尾部加载这么多字节，避免整文件同步读取 */
+const MAX_READ_BYTES = 2 * 1024 * 1024;
 let logDir = '';
 let current = '';
 let stream = null;
+let fallbackUsed = false;
 
 function pad(n) {
   return String(n).padStart(2, '0');
@@ -29,24 +33,54 @@ function prune() {
       .sort();
     while (files.length > MAX_FILES) {
       const name = files.shift();
-      fs.unlinkSync(path.join(logDir, name));
+      /* 3.7.0 BUG-STO-4：单条删除独立 try/catch，被占用时跳过，不能中断后续清理 */
+      try {
+        fs.unlinkSync(path.join(logDir, name));
+      } catch (err) { /* 单个文件删除失败不影响其它轮转文件 */ }
     }
   } catch (err) { /* 清理失败不影响主流程 */ }
 }
 
+/* 3.7.0 BUG-STO-1：写日志的流必须自己吃掉 error 事件。
+   Node 对没有 error 监听的流会直接抛出，磁盘满/目录被安全软件锁定都会把主进程打死，
+   而"写日志"本身成了崩溃源，故障现场反而留不下证据。 */
+function openStream(dirPath, name) {
+  const next = fs.createWriteStream(path.join(dirPath, name), { flags: 'a' });
+  next.on('error', () => {
+    if (stream === next) {
+      current = '';
+      stream = null;
+    }
+  });
+  return next;
+}
+
 function ensure(date) {
   const name = `app-${stamp(date)}.log`;
-  if (name === current && stream) return;
+  if (name === current && stream && !stream.destroyed) return;
   try {
     if (stream) stream.end();
     logDir = path.join(app.getPath('userData'), 'logs');
     fs.mkdirSync(logDir, { recursive: true });
+    fs.accessSync(logDir, fs.constants.W_OK);
     current = name;
-    stream = fs.createWriteStream(path.join(logDir, name), { flags: 'a' });
+    stream = openStream(logDir, name);
     prune();
   } catch (err) {
     current = '';
     stream = null;
+    /* 3.7.0 BUG-STO-1：日志目录不可写时降级到系统临时目录，保证还有留证能力 */
+    if (fallbackUsed) return;
+    fallbackUsed = true;
+    try {
+      logDir = path.join(os.tmpdir(), 'fnos-logs');
+      fs.mkdirSync(logDir, { recursive: true });
+      current = name;
+      stream = openStream(logDir, name);
+    } catch (err2) {
+      current = '';
+      stream = null;
+    }
   }
 }
 
@@ -62,7 +96,7 @@ function write(level, scope, args) {
   if (level === 'ERROR') console.error(line);
   else if (level === 'WARN') console.warn(line);
   else console.log(line);
-  if (stream) {
+  if (stream && !stream.destroyed) {
     try { stream.write(line + '\n'); } catch (err) { /* 忽略写入失败 */ }
   }
 }
@@ -79,12 +113,29 @@ function dir() {
   return logDir || path.join(app.getPath('userData'), 'logs');
 }
 
+/* 3.7.0 BUG-STO-3：读日志前先 stat，超过上限只按尾部定长读取，
+   否则几十 MB 的日志被 readFileSync 一次性读进内存，主进程会卡住数百毫秒 */
+function readTextCapped(file) {
+  const stat = fs.statSync(file);
+  if (stat.size <= MAX_READ_BYTES) return fs.readFileSync(file, 'utf8');
+  const fd = fs.openSync(file, 'r');
+  try {
+    const start = stat.size - MAX_READ_BYTES;
+    const buf = Buffer.allocUnsafe(MAX_READ_BYTES);
+    const read = fs.readSync(fd, buf, 0, MAX_READ_BYTES, start);
+    /* 首行可能是被截断的半行，直接丢弃 */
+    return buf.slice(0, read).toString('utf8').replace(/^[^\n]*\n/, '');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function tail(limit) {
   const max = Math.max(1, Number(limit) || 400);
   try {
     const file = path.join(dir(), `app-${stamp(new Date())}.log`);
     if (!fs.existsSync(file)) return '';
-    const lines = fs.readFileSync(file, 'utf8').split('\n');
+    const lines = readTextCapped(file).split('\n');
     return lines.slice(-max).join('\n');
   } catch (err) {
     return '';
@@ -118,7 +169,7 @@ function readFile(name, options) {
     const max = Math.max(50, Math.min(20000, Number(opts.limit) || 2000));
     const level = String(opts.level || '').trim().toUpperCase();
     const keyword = String(opts.keyword || '').trim().toLowerCase();
-    const lines = fs.readFileSync(file, 'utf8').split('\n');
+    const lines = readTextCapped(file).split('\n');
     const matched = lines.filter((line) => {
       if (!line) return false;
       if (level && level !== 'ALL' && line.indexOf('[' + level + ']') < 0) return false;

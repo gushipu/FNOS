@@ -33,11 +33,15 @@ const CONNECT_TIMEOUT = 300;
    成本一样但覆盖的是"整轮抖动"，而不是同一个端口的两次相邻尝试 */
 const CONNECT_TRIES = 1;
 const SNIFF_TIMEOUT = 1000;
-const SCAN_CONCURRENCY = 1024;
+/* 3.7.0 BUG-NET-16：原来是 1024，一秒钟内向 NAS 吐出上千个半开连接，
+   家用路由器/AP 的 NAT 会话表当场就被打满，家里其它设备一起断网。
+   按 300 收敛：单端口 300ms 超时下仍然能在 20 秒内扫完高位段。 */
+const SCAN_CONCURRENCY = 300;
 /* 复核轮（整表重扫一次）用更短的超时和更高并发：这一轮只为捞回被整轮丢包丢掉的端口，
-   不需要给每个端口留足握手时间，越便宜越好 */
+   不需要给每个端口留足握手时间，越便宜越好。
+   3.7.0 BUG-NET-16：原来是 1536，比首轮还猛，等于用更狠的洪峰去救洪峰打掉的结果，降到 400。 */
 const FAST_TIMEOUT = 200;
-const FAST_CONCURRENCY = 1536;
+const FAST_CONCURRENCY = 400;
 const SNIFF_CONCURRENCY = 16;
 /* 标题抓取失败（超时/连接被断）不代表端口不是容器，扫完对这些端口补探一次 */
 const SNIFF_RETRY = 1;
@@ -210,6 +214,7 @@ function requestTitle(options) {
   };
   /* 只为抓标题：容器反代的自签证书在这里不做信任判断，信任由直连时的 certificate-error 决定 */
   if (opts.secure) requestOptions.rejectUnauthorized = false;
+  const pin = String(opts.pin || '').replace(/:/g, '').toLowerCase();
   return new Promise((resolve) => {
     let settled = false;
     const finish = (result) => {
@@ -218,27 +223,56 @@ function requestTitle(options) {
       resolve(result);
     };
     let request;
+    let peerFingerprint = '';
     try {
       request = client.request(requestOptions, (res) => {
         const status = Number(res.statusCode) || 0;
         /* 明文打到 TLS 端口、TLS 打到明文端口，对端都直接回 400/426：不读正文，交给另一种协议再探 */
         if (status === 400 || status === 426) {
           res.resume();
-          finish({ port: opts.port, protocol, rejected: true, status, title: '' });
+          finish({ port: opts.port, protocol, rejected: true, status, title: '', fingerprint: peerFingerprint });
           return;
         }
         let body = '';
         res.setEncoding('utf8');
         res.on('data', (chunk) => {
-          if (body.length < 16384) body += chunk;
+          /* 3.7.0 BUG-NET-15：超限立刻断开，原来只停止拼接却把剩余 body 全收完，
+             盲扫几十个端口时每个都在拖着一条长连接 */
+          if (body.length >= 16384) {
+            try { res.destroy(); } catch (err) { /* 忽略 */ }
+            finish({ port: opts.port, protocol, rejected: false, status, title: titleOf(body), fingerprint: peerFingerprint });
+            return;
+          }
+          body += chunk;
         });
-        res.on('end', () => finish({ port: opts.port, protocol, rejected: false, status, title: titleOf(body) }));
+        res.on('end', () => finish({
+          port: opts.port, protocol, rejected: false, status, title: titleOf(body), fingerprint: peerFingerprint
+        }));
         res.on('error', () => finish(null));
       });
     } catch (err) {
       finish(null);
       return;
     }
+    /* 3.7.0 BUG-NET-4：容器 HTTPS 端口关掉了证书校验（自签必须关），
+       但关掉校验不等于放弃身份核对：绑定过指纹的端口必须比对指纹，
+       否则同网段任何一台机器抢注这个端口都能冒充容器入口。 */
+    request.on('socket', (socket) => {
+      if (!opts.secure || !socket || typeof socket.on !== 'function') return;
+      socket.on('secureConnect', () => {
+        try {
+          const cert = socket.getPeerCertificate ? socket.getPeerCertificate() : null;
+          const raw = (cert && (cert.fingerprint256 || cert.fingerprint)) || '';
+          peerFingerprint = String(raw).replace(/:/g, '').toLowerCase();
+        } catch (err) {
+          peerFingerprint = '';
+        }
+        if (!pin) return;
+        if (peerFingerprint === pin) return;
+        try { request.destroy(); } catch (err) { /* 忽略 */ }
+        finish({ port: opts.port, protocol, rejected: true, status: 0, title: '', fingerprint: peerFingerprint, identity: 'mismatch' });
+      });
+    });
     request.on('timeout', () => {
       try { request.destroy(); } catch (err) { /* 忽略 */ }
       finish(null);
@@ -254,10 +288,12 @@ function requestTitle(options) {
  * 这两种情况再补一次 TLS 探测。3.4.5 之前 https 容器端口在这里就被丢掉了，
  * 结果这类容器永远只能回退 FN Connect。
  */
-async function sniffPort(host, port, timeout) {
+async function sniffPort(host, port, timeout, pin) {
   const plain = await requestTitle({ secure: false, host, port, timeout });
   if (plain && !plain.rejected && plain.title) return plain;
-  const secure = await requestTitle({ secure: true, host, port, timeout });
+  const secure = await requestTitle({ secure: true, host, port, timeout, pin });
+  /* 3.7.0 BUG-NET-4：指纹对不上就是明确拒绝，不再退回去用别的依据认领这个端口 */
+  if (secure && secure.identity === 'mismatch') return secure;
   if (secure && !secure.rejected && secure.title) return secure;
   /* TLS 拿到响应但没有标题：仍记为 https 端口，交给内容校验兜底，别当它不存在 */
   if (secure && !secure.rejected) return secure;
@@ -278,8 +314,11 @@ const PLACEHOLDER_TITLE = /^(?:welcome to (?:nginx|openresty|tengine|apache)[!.]
  */
 async function verifyCandidate(lanHost, entry, hints) {
   if (!entry || !entry.port) return false;
-  const info = await sniffPort(lanHost, entry.port, SNIFF_TIMEOUT);
+  /* 3.7.0 BUG-NET-4：已记录指纹的 https 端口必须比中同一张证书才算它 */
+  const info = await sniffPort(lanHost, entry.port, SNIFF_TIMEOUT, entry.protocol === 'https' ? entry.fingerprint : '');
   if (!info) return false;
+  if (info.identity === 'mismatch') return false;
+  if (entry.protocol === 'https' && entry.fingerprint && info.fingerprint && info.fingerprint !== entry.fingerprint) return false;
   const status = Number(info.status) || 0;
   if (status >= 500) return false;
   const title = String(info.title || '');
@@ -291,6 +330,39 @@ async function verifyCandidate(lanHost, entry, hints) {
   if (!list.length) return true;
   /* 有候选标题但对不上：这个端口八成是别的应用，不做唯一兜底 */
   return matchAny(list, title);
+}
+
+/**
+ * 3.7.0 BUG-NET-4：https 端口把对端证书指纹一起记下来。
+ * 容器反代用的是自签证书，没法走系统信任链，唯一能核对的锚点就是"上次见到的那张证书"。
+ */
+function entryOf(port, info) {
+  return {
+    port,
+    title: String((info && info.title) || ''),
+    protocol: info && info.protocol === 'https' ? 'https' : 'http',
+    fingerprint: String((info && info.fingerprint) || '')
+  };
+}
+
+/**
+ * 3.7.0 BUG-NET-2：缓存命中不能只做 TCP 探测。
+ * TCP 能连上只说明"有个东西在 listen"，容器重建、端口被别的服务占用都会连着；
+ * 必须再确认它真的还在回这个应用的页面（https 还要比中同一张证书）。
+ */
+async function confirmCached(lanHost, entry) {
+  if (!entry || !entry.port) return false;
+  const pin = entry.protocol === 'https' ? entry.fingerprint : '';
+  const info = await sniffPort(lanHost, entry.port, SNIFF_TIMEOUT, pin);
+  if (!info || info.rejected || info.identity === 'mismatch') return false;
+  if (!(Number(info.status) > 0)) return false;
+  if (entry.protocol === 'https' && entry.fingerprint && info.fingerprint && info.fingerprint !== entry.fingerprint) return false;
+  if (info.protocol !== entry.protocol) return false;
+  const title = String(info.title || '');
+  const saved = String(entry.title || '');
+  if (!saved) return true;
+  if (!title) return true;
+  return titleMatches(saved, title) || titleMatches(title, saved);
 }
 
 function freshTable(lanHost) {
@@ -403,8 +475,8 @@ async function resniffPorts(lanHost, ports, hints) {
         info = await sniffPort(lanHost, port, RESNIFF_TIMEOUT);
         if (info && info.title) break;
       }
-      if (!info || !info.title || isFnosMain(info.title)) continue;
-      const entry = { port, title: info.title, protocol: info.protocol === 'https' ? 'https' : 'http' };
+      if (!info || !info.title || isFnosMain(info.title) || info.identity === 'mismatch') continue;
+      const entry = entryOf(port, info);
       entries.push(entry);
       if (matchAny(hints, info.title)) {
         hit = entry;
@@ -470,8 +542,8 @@ function scanHostNow(lanHost, hints, options) {
         if (unreadable.length < RESNIFF_LIMIT) unreadable.push(port);
         continue;
       }
-      if (!info.title || isFnosMain(info.title)) continue;
-      const entry = { port, title: info.title, protocol: info.protocol === 'https' ? 'https' : 'http' };
+      if (!info.title || isFnosMain(info.title) || info.identity === 'mismatch') continue;
+      const entry = entryOf(port, info);
       keep(entry);
       if (matchAny(hints, info.title)) {
         hit = entry;
@@ -539,8 +611,10 @@ async function resolve(options) {
   const cached = hits.get(containerHost);
   if (!opts.force && cached && cached.lanHost === lanHost && Date.now() - cached.at < (cached.ok ? TABLE_TTL : (cached.ttl || MISS_TTL))) {
     if (!cached.ok) return { ok: false, reason: cached.reason || 'port-not-found' };
-    /* 命中缓存也要确认端口还活着：容器重建后端口会变，别把标签带到已经废弃的端口上 */
-    if (await probePort(lanHost, cached.entry.port, CONNECT_TIMEOUT)) return build(cached.entry);
+    /* 命中缓存也要确认端口还活着：容器重建后端口会变，别把标签带到已经废弃的端口上。
+       3.7.0 BUG-NET-2：只做 TCP 探测不够——端口通只说明有服务在 listen，
+       容器重建后端口被别的应用占用时照样通，必须再验一次页面身份（https 还要比中证书指纹） */
+    if (await confirmCached(lanHost, cached.entry)) return build(cached.entry);
     hits.delete(containerHost);
   }
 
@@ -601,10 +675,15 @@ async function resolve(options) {
         break;
       }
       scanned = await withScanSlot(async () => {
-        /* 排队等掉的时间要从本轮预算里扣；复核轮另外保底 12 秒，
-           否则排在前面的标签一慢，复核轮就在半途被截断，结果又是「没扫完」 */
+        /* 排队等掉的时间要从本轮预算里扣：复核轮最多花剩余预算（且不超过 12 秒），
+           不能反过来抬高超时承诺 */
         await waitScanGap();
-        const left = Math.max(RESWEEP_BUDGET, budget - Date.now());
+        /* 3.7.0 BUG-NET-3：复核轮只能花"总预算剩余"的时间，原来用 Math.max 保底 12 秒，
+           等于把整体耗时往上顶到 25 秒承诺之外；剩余预算已经用光就直接收工 */
+        const left = Math.min(RESWEEP_BUDGET, budget - Date.now());
+        if (left <= 0) {
+          return { entries: [], complete: false, cursor: 0, hit: null };
+        }
         const sweptNow = await scanHostNow(lanHost, hints, {
           /* 整表快扫复核：捞回被整轮丢包丢掉的端口，同时把「确实没有」的依据凑齐 */
           seedEntries: merged,
@@ -667,7 +746,13 @@ async function resolve(options) {
     at: Date.now(),
     lanHost,
     ok: true,
-    entry: { port: matched.port, title: matched.title, protocol: matched.protocol === 'https' ? 'https' : 'http' }
+    /* 3.7.0 BUG-NET-4：把 https 端口的证书指纹一起记住，下次命中缓存时才有可比对的锚点 */
+    entry: {
+      port: matched.port,
+      title: matched.title,
+      protocol: matched.protocol === 'https' ? 'https' : 'http',
+      fingerprint: String(matched.fingerprint || '')
+    }
   });
   return build(matched);
 }
@@ -714,8 +799,10 @@ function hitsSnapshot() {
     out[key] = {
       lanHost: String(value.lanHost || ''),
       port: Number(value.entry.port) || 0,
-      title: String(value.entry.title || ''),
-      protocol: value.entry.protocol === 'https' ? 'https' : 'http'
+      title: String(value.entry.title || '').slice(0, 120),
+      protocol: value.entry.protocol === 'https' ? 'https' : 'http',
+      /* 3.7.0 BUG-NET-4：指纹要跟着落盘，否则重启后 https 容器端口没有可比对的锚点 */
+      fingerprint: String(value.entry.fingerprint || '')
     };
   });
   return out;
@@ -734,13 +821,24 @@ function hydrate(map) {
     const lanHost = String(item.lanHost || '').trim();
     const port = Number(item.port) || 0;
     if (!lanHost || !port) return;
+    /* 3.7.0 BUG-NET-5：回灌的记录来自配置文件，不能原样信任。
+       主机必须是合法 IP、端口必须在合法区间，否则一条被改坏的记录会把容器标签带到任意地址 */
+    if (!/^[0-9a-fA-F:.]{3,45}$/.test(lanHost)) return;
+    if (port <= 0 || port > 65535) return;
     if (!isFnContainerHost(key)) return;
     if (hits.has(key)) return;
     hits.set(key, {
       at: Date.now(),
       lanHost,
       ok: true,
-      entry: { port, title: String(item.title || ''), protocol: item.protocol === 'https' ? 'https' : 'http' }
+      entry: {
+        port,
+        /* 标题只是展示与复核用的提示，裁剪长度避免脏数据占满 UI */
+        title: String(item.title || '').trim().slice(0, 120),
+        protocol: item.protocol === 'https' ? 'https' : 'http',
+        /* 3.7.0 BUG-NET-4：https 端口的证书指纹跟着回灌，缺指纹时下次统计按"未绑定"处理 */
+        fingerprint: String(item.fingerprint || '').replace(/:/g, '').toLowerCase().slice(0, 128)
+      }
     });
     count += 1;
   });
@@ -762,7 +860,9 @@ function tableSnapshot() {
       entries: table.entries.slice(0, 200).map((item) => ({
         port: Number(item.port) || 0,
         title: String(item.title || '').slice(0, 120),
-        protocol: item.protocol === 'https' ? 'https' : 'http'
+        protocol: item.protocol === 'https' ? 'https' : 'http',
+        /* 3.7.0 BUG-NET-4：https 端口的证书指纹随端口表一起持久化 */
+        fingerprint: String(item.fingerprint || '')
       }))
     };
     count += 1;
@@ -778,14 +878,17 @@ function hydrateTables(map) {
     if (count >= 20) return;
     const table = map[lanHost];
     if (!lanHost || !table || !Array.isArray(table.entries)) return;
+    /* 3.7.0 BUG-NET-5：端口表同样来自配置文件，主机名与端口必须合法，标题要裁剪 */
+    if (!/^[0-9a-fA-F:.]{3,45}$/.test(String(lanHost).trim())) return;
     if (tables.has(lanHost)) return;
     const entries = table.entries
       .map((item) => ({
         port: Number(item && item.port) || 0,
-        title: String((item && item.title) || ''),
-        protocol: item && item.protocol === 'https' ? 'https' : 'http'
+        title: String((item && item.title) || '').trim().slice(0, 120),
+        protocol: item && item.protocol === 'https' ? 'https' : 'http',
+        fingerprint: String((item && item.fingerprint) || '').replace(/:/g, '').toLowerCase().slice(0, 128)
       }))
-      .filter((item) => item.port > 0 && item.title);
+      .filter((item) => item.port > 0 && item.port <= 65535 && item.title);
     if (!entries.length) return;
     tables.set(lanHost, { at: Date.now(), entries, complete: Boolean(table.complete) });
     count += 1;

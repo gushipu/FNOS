@@ -220,6 +220,8 @@ contextBridge.exposeInMainWorld('fnos', {
     list: () => invoke('apps:list'),
     record: (payload) => invoke('apps:record', payload),
     saveIcon: (appId, dataUrl) => invoke('apps:save-icon', appId, dataUrl),
+    /* 3.7.0 BUG-STO-8：图标按需单取，避免 list 一次性搬运全部 base64 */
+    icon: (appId) => invoke('apps:icon', appId),
     pickIcon: (appId) => invoke('apps:pick-icon', appId),
     remove: (appId) => invoke('apps:remove', appId),
     open: () => invoke('apps:open'),

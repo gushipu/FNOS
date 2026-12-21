@@ -14,16 +14,25 @@ function canEncrypt() {
   }
 }
 
-function encrypt(text) {
+/* 3.7.0 BUG-SEC-6：明确区分"加密成功"和"无法加密"。
+   原实现加密不可用或抛异常时直接把明文当密文返回，调用方照常写盘，
+   于是 config.json 里躺着一份永远不可能被察觉的明文口令。 */
+function encryptEx(text) {
   const raw = String(text == null ? '' : text);
-  if (!raw) return '';
-  if (raw.startsWith(PREFIX)) return raw;
-  if (!canEncrypt()) return raw;
+  if (!raw) return { ok: true, token: '' };
+  if (raw.startsWith(PREFIX)) return { ok: true, token: raw };
+  if (!canEncrypt()) return { ok: false, token: '', error: '系统安全存储不可用' };
   try {
-    return PREFIX + safeStorage.encryptString(raw).toString('base64');
+    return { ok: true, token: PREFIX + safeStorage.encryptString(raw).toString('base64') };
   } catch (err) {
-    return raw;
+    return { ok: false, token: '', error: (err && err.message) || '加密失败' };
   }
+}
+
+function encrypt(text) {
+  const result = encryptEx(text);
+  /* 加密失败时返回空串而不是明文：宁可丢内容，也不把明文当密文存下去 */
+  return result.ok ? result.token : '';
 }
 
 function decrypt(token) {
@@ -73,12 +82,20 @@ function readBlob(encrypted) {
   return readBlobEx(encrypted).data;
 }
 
-function writeBlob(value) {
+/* 3.7.0 BUG-SEC-6：写密文同样要能报告失败，避免调用方把空串当成"已加密的空库"写回磁盘 */
+function writeBlobEx(value) {
+  let body = '';
   try {
-    return encrypt(JSON.stringify(value || {}));
+    body = JSON.stringify(value || {});
   } catch (err) {
-    return '';
+    return { ok: false, token: '', error: '凭据库序列化失败' };
   }
+  return encryptEx(body);
+}
+
+function writeBlob(value) {
+  const result = writeBlobEx(value);
+  return result.ok ? result.token : '';
 }
 
 function derive(password, saltHex) {
@@ -112,6 +129,6 @@ function randomToken() {
 }
 
 module.exports = {
-  canEncrypt, encrypt, decrypt, isEncrypted,
-  readBlob, readBlobEx, writeBlob, hashPassword, verifyPassword, randomToken
+  canEncrypt, encrypt, encryptEx, decrypt, isEncrypted,
+  readBlob, readBlobEx, writeBlob, writeBlobEx, hashPassword, verifyPassword, randomToken
 };

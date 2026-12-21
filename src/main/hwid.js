@@ -24,6 +24,8 @@ const DEFAULT_TIMEOUT = 4000;
 /* 结果缓存：同一地址的设备 UUID 不会频繁变化，避免每次绑定都重连 */
 const CACHE_TTL = 10 * 60 * 1000;
 const MAX_FRAME = 1024 * 1024;
+/* 3.7.0 BUG-IPC-14：单帧有上限，但分片重组后的整条消息也必须有上限，否则连续分片可以耗尽内存 */
+const MAX_MESSAGE = 4 * 1024 * 1024;
 
 const cache = new Map();
 
@@ -164,6 +166,9 @@ function wsExchange(target, messages, timeout) {
     let settled = false;
     let socket = null;
     let buffer = Buffer.alloc(0);
+    /* 3.7.0 BUG-IPC-14：分片消息重组状态 */
+    let pending = Buffer.alloc(0);
+    let pendingText = false;
     let handshakeDone = false;
     let sent = 0;
     const resps = [];
@@ -219,18 +224,44 @@ function wsExchange(target, messages, timeout) {
         }
         buffer = parsed.rest;
         parsed.frames.forEach((frame) => {
+          if (settled) return;
           if (frame.opcode === 0x9) {
             socket.write(encodeControlFrame(0xa, frame.payload));
             return;
           }
+          /* 3.7.0 BUG-IPC-14：pong 无需处理；控制帧不能进入消息拼接 */
+          if (frame.opcode === 0xa) return;
           if (frame.opcode === 0x8) {
             clear();
             finish({ ok: false, resps, error: 'closed' });
             return;
           }
-          if (frame.opcode !== 0x1 && frame.opcode !== 0x0) return;
-          const text = frame.payload.toString('utf8');
+          /* 3.7.0 BUG-IPC-14：按 RFC 6455 重组分片。
+             原实现遇到 fin=false 的帧直接丢弃，服务端一旦把响应拆成多帧
+             （或夹带 ping），这里就永远凑不满数量，最后以 timeout 判失败。 */
+          if (frame.opcode === 0x1 || frame.opcode === 0x2) {
+            /* 二进制帧不是我们要的 JSON，标记为非文本分片后整体忽略 */
+            pendingText = frame.opcode === 0x1;
+            pending = pendingText ? Buffer.from(frame.payload) : Buffer.alloc(0);
+          } else if (frame.opcode === 0x0) {
+            if (!pendingText) return;
+            if (pending.length + frame.payload.length > MAX_MESSAGE) {
+              clear();
+              finish({ ok: false, resps, error: 'message-too-large' });
+              return;
+            }
+            pending = Buffer.concat([pending, frame.payload]);
+          } else {
+            return;
+          }
           if (!frame.fin) return;
+          if (!pendingText) {
+            pending = Buffer.alloc(0);
+            return;
+          }
+          const text = pending.toString('utf8');
+          pending = Buffer.alloc(0);
+          pendingText = false;
           resps.push(text);
           if (resps.length >= messages.length) {
             clear();

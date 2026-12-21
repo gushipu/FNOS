@@ -51,11 +51,17 @@ function render() {
 
     const icon = document.createElement('div');
     icon.className = 'icon';
-    if (app.icon) {
+    if (app.hasIcon) {
+      /* 3.7.0 BUG-STO-8：图标不再随列表下发，渲染到该条目时才向主进程取一次 */
       const img = document.createElement('img');
-      img.src = app.icon;
       img.alt = app.name || '应用';
       icon.appendChild(img);
+      api.apps.icon(app.appId).then((res) => {
+        if (res && res.ok && res.icon) img.src = res.icon;
+        else if (icon.contains(img)) { icon.removeChild(img); icon.textContent = initialOf(app.name); }
+      }).catch(() => {
+        if (icon.contains(img)) { icon.removeChild(img); icon.textContent = initialOf(app.name); }
+      });
     } else {
       icon.textContent = initialOf(app.name);
     }

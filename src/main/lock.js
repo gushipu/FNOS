@@ -14,24 +14,41 @@ let lastActivityLock = 0;
 let failCount = 0;
 let failBlockUntil = 0;
 
+/* 3.7.0 BUG-SEC-10：失败次数与封禁截止时间原先只存在内存里，
+   结束进程再启动就清零，退避形同虚设。改为随配置持久化，冷启动后继续生效 */
+function loadFailures() {
+  const cfg = store.getSettings();
+  failCount = Math.max(0, Number(cfg.lockFailCount) || 0);
+  failBlockUntil = Math.max(0, Number(cfg.lockFailBlockUntil) || 0);
+  return { failCount, failBlockUntil };
+}
+
+function saveFailures() {
+  store.patchSettings({ lockFailCount: failCount, lockFailBlockUntil: failBlockUntil });
+}
+
 function throttleError() {
+  loadFailures();
   const now = Date.now();
   if (now >= failBlockUntil) return '';
   return `密码错误次数过多，请 ${Math.ceil((failBlockUntil - now) / 1000)} 秒后再试`;
 }
 
 function registerFailure() {
+  loadFailures();
   failCount += 1;
   if (failCount >= 5) {
     const seconds = Math.min(300, 5 * Math.pow(2, failCount - 5));
     failBlockUntil = Date.now() + seconds * 1000;
     log.warn('解锁失败次数过多，已临时限制尝试', failCount, seconds);
   }
+  saveFailures();
 }
 
 function resetFailures() {
   failCount = 0;
   failBlockUntil = 0;
+  saveFailures();
 }
 
 function setHooks(next) {

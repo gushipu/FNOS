@@ -3,6 +3,10 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<!-- 3.7.0 BUG-REN-5：本页此前是唯一没有 CSP 的页面，被当作开放跳板时缺少兜底。
+     页面只有内联样式与内联脚本，因此按最小集合放开 inline，其余一律禁止。 -->
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" />
 <title>无法打开此页面</title>
 <style>
   :root { color-scheme: light dark; }
@@ -48,7 +52,17 @@
 <script>
 (function () {
   var params = new URLSearchParams(location.search);
-  var target = params.get('url') || '';
+  /* 3.7.0 BUG-REN-5：target 来自 URL 参数，必须校验协议白名单后才能用于跳转，
+     否则构造 file:// 或任意站点链接即可把失败页当成开放跳板 */
+  var safeTarget = function (value) {
+    if (!value) return '';
+    try {
+      var parsed = new URL(value, location.href);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return parsed.href;
+    } catch (err) { /* 非法 URL 一律丢弃 */ }
+    return '';
+  };
+  var target = safeTarget(params.get('url') || '');
   var code = params.get('code') || '';
   var desc = params.get('desc') || '';
   var host = params.get('host') || '';

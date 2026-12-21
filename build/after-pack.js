@@ -16,6 +16,9 @@ module.exports = async function afterPack(context) {
     execFileSync('codesign', ['--verify', '--deep', '--strict', appPath], { stdio: 'inherit' });
     console.log(`[after-pack] ad-hoc 签名完成: ${appPath}`);
   } catch (err) {
-    console.error('[after-pack] ad-hoc 签名失败（继续打包）:', (err && err.message) || err);
+    /* 3.7.0 BUG-BLD-2：签名失败必须阻断打包。此前只打印一条日志就继续，
+       产出的是"未签名但看起来正常"的安装包，用户装上后局域网权限、公证全都不成立 */
+    console.error('[after-pack] ad-hoc 签名失败:', (err && err.message) || err);
+    throw new Error(`[after-pack] macOS 签名校验未通过，已中止打包: ${(err && err.message) || err}`);
   }
 };

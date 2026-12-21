@@ -1,0 +1,20 @@
+# 3.7.0 BUG-BLD-2：第三方二进制（内置 MPV 内核）摘要清单
+#
+# 格式：<64 位 SHA256 小写十六进制><空格><文件名>
+# 文件名指下载到磁盘后的实际文件名，CI 会用它做精确匹配：
+#   - mpv-runtime-x86_64.zip                     本仓库 mpv-runtime Release 的 Windows 内核包
+#   - mpv-x86_64-<日期>-git-<提交>.7z            回落到 zhongfly/mpv-winbuild 时的实际资产名
+#   - mpv-runtime-mac-arm64.zip                  macOS arm64 内核包
+#   - mpv-runtime-mac-x64.zip                    macOS x64 内核包
+#   - macos-<版本>-arm.zip / macos-<版本>-intel.zip  mpv 官方 CI 的 macOS 资产名
+#
+# 未在清单中登记摘要的资产，构建会直接失败（fail closed），不会使用来源不明或已被替换的二进制。
+# 首次升级内核时，请按下述步骤固定摘要后再提交：
+#   Windows:  Get-FileHash -Algorithm SHA256 .\mpv-runtime.zip
+#   macOS:    shasum -a 256 ./mpv-runtime-mac-arm64.zip
+#   Linux:    sha256sum ./mpv-runtime-x86_64.zip
+#
+# 以下为 mpv-runtime Release 三个资产的实际摘要（3.7.0 固定）
+1fd2e0c252b42c91da55fd4f185ca6fcd000664036ec910435ea1710b5ac3240  mpv-runtime-x86_64.zip
+b3839ec7226cffe861d63af06373cb72c3b65b52a9c6b942f2d6a83c8a72cfb6  mpv-runtime-mac-arm64.zip
+f654bd7f961cfa7048c5d3baacc6f57849f20d05c1830daf4aaf7e61b2f6d68c  mpv-runtime-mac-x64.zip

@@ -29,6 +29,9 @@ const hwid = require('./hwid');
 const PROBE_TIMEOUT = 1200;
 const IDENTITY_TIMEOUT = 1500;
 const CACHE_TTL = 30 * 1000;
+/* 3.7.0 BUG-NET-8：失败/未确认结论不能和成功结论用同一个 TTL，
+   否则一次弱网抖动会让线路在半分钟内持续不可用 */
+const FAIL_CACHE_TTL = 8 * 1000;
 const SCAN_TIMEOUT = 400;
 const SCAN_CONCURRENCY = 210;
 const DISCOVER_COOLDOWN = 10 * 60 * 1000;
@@ -126,6 +129,10 @@ function netGeneration() {
   if (lastNetGen && current !== lastNetGen) {
     probeCache.clear();
     protoCache.clear();
+    /* 3.7.0 BUG-NET-6：页面特征缓存保存的是「这个地址像不像飞牛」，
+       换网后同一个 IP 很可能是另一台设备（家里 192.168.1.10 → 公司 192.168.1.10），
+       不清就等于拿旧判定给新设备背书。 */
+    pageCache.clear();
   }
   lastNetGen = current;
   return current;
@@ -308,7 +315,13 @@ function looksLikeFnas(url) {
         let body = '';
         res.setEncoding('utf8');
         res.on('data', (chunk) => {
-          if (body.length > 8192) return;
+          /* 3.7.0 BUG-NET-15：超限就断开连接，原来只是"不再拼接"却把剩下的 body 全收完，
+             扫网时几十个候选各拖着一条长连接不放 */
+          if (body.length > 8192) {
+            try { res.destroy(); } catch (err) { /* 忽略 */ }
+            finish(/飞牛|fnos|fnOS/i.test(body));
+            return;
+          }
           body += chunk;
         });
         res.on('end', () => finish(/飞牛|fnos|fnOS/i.test(body) || /飞牛|fnos/i.test(String(res.headers.server || ''))));
@@ -479,36 +492,57 @@ async function verifyIdentity(server, lanUrl, expected) {
     : (expected || {});
   const wantFingerprint = String(expect.fingerprint || '').toLowerCase();
   const wantDeviceId = String(expect.deviceId || '').toLowerCase();
+  /* 3.7.0 BUG-NET-1：有没有身份锚点决定结论的性质，必须显式参与判定 */
+  const hasAnchor = Boolean(wantDeviceId || wantFingerprint);
   /* 缓存键必须带上身份锚：同一地址在不同调用方可能锚定设备标识或证书指纹，
      共用一份缓存会变成“谁先探测谁说了算”，端口页与主站结论互相打架 */
   const key = `${(server && server.id) || ''}|${lanUrl}|${wantDeviceId}|${wantFingerprint}`;
   const cached = probeCache.get(key);
-  if (cached && cached.gen === gen && Date.now() - cached.at < CACHE_TTL) return cached;
+  if (cached && cached.gen === gen && Date.now() - cached.at < (cached.ttl || CACHE_TTL)) return cached;
   const alive = await reachable(lanUrl, PROBE_TIMEOUT);
   let fingerprint = '';
   let deviceId = '';
   let matchedBy = '';
   let identityOk = false;
+  let reason = alive ? 'unconfirmed' : 'offline';
   if (alive) {
     if (protocol === 'https') {
       const identity = await tlsIdentity(lanUrl);
       fingerprint = (identity && identity.fingerprint) || '';
       deviceId = (identity && identity.deviceId) || '';
-      /* 设备标识优先：证书续期只会让指纹变，设备标识不变，
-         不能因为换了张证书就把自己的 NAS 判成「别人的设备」 */
-      if (wantDeviceId && deviceId) {
+      /* 3.7.0 BUG-NET-7：证书里"有 deviceId"只说明对端自称是飞牛，
+         任何主机都能签一张带该字段的自签证书，必须与绑定锚点比对后才算通过。 */
+      if (!hasAnchor) {
+        identityOk = false;
+        matchedBy = '';
+        reason = 'unconfirmed';
+      } else if (wantDeviceId && deviceId) {
+        /* 设备标识优先：证书续期只会让指纹变，设备标识不变，
+           不能因为换了张证书就把自己的 NAS 判成「别人的设备」 */
         identityOk = deviceId === wantDeviceId;
         matchedBy = identityOk ? 'device' : '';
+        reason = identityOk ? 'verified' : 'mismatch';
       } else if (wantFingerprint) {
         identityOk = fingerprint === wantFingerprint;
         matchedBy = identityOk ? 'fingerprint' : '';
+        reason = identityOk ? 'verified' : 'mismatch';
+      } else {
+        reason = 'mismatch';
       }
     } else {
-      /* 明文直连没有证书可校验：只有用户确认过的绑定才允许，且不视为「已验证身份」 */
-      identityOk = !wantFingerprint && !wantDeviceId;
+      /* 3.7.0 BUG-NET-1：明文直连没有证书可校验，原来写成"没有锚点就判定可信"，
+         等于把「谁都没验过」当成「验过并可信」。现在一律不通过，
+         首次绑定必须由用户在看到设备标识后显式确认（服务端只返回 unconfirmed）。 */
+      identityOk = false;
+      matchedBy = '';
+      reason = 'unconfirmed';
     }
   }
-  const result = { alive, identityOk, fingerprint, deviceId, matchedBy, protocol, gen, at: Date.now() };
+  /* 3.7.0 BUG-NET-8：失败结论用更短的 TTL，避免一次弱网抖动把线路锁死半分钟以上 */
+  const ttl = identityOk ? CACHE_TTL : Math.min(CACHE_TTL, FAIL_CACHE_TTL);
+  const result = {
+    alive, identityOk, fingerprint, deviceId, matchedBy, reason, anchor: hasAnchor, protocol, gen, ttl, at: Date.now()
+  };
   probeCache.set(key, result);
   return result;
 }
@@ -566,8 +600,20 @@ async function discover(options) {
     const identity = item.scheme === 'https'
       ? await tlsIdentity(item.url)
       : { fingerprint: '', deviceId: '', sign: '', version: '' };
-    /* 带厂商签发设备标识的，一定是飞牛本机；没标识的再退回页面特征判断 */
-    const verified = Boolean(identity.deviceId) || await looksLikeFnas(item.url);
+    /* 3.7.0 BUG-NET-7：证书里的 deviceId 只能说明对端"自称"是飞牛，
+       任何主机都能自签一张塞了这个字段的证书，所以：
+       - suspect：看起来像飞牛（有设备标识 / 页面特征），仅用于"提示用户有候选"；
+       - verified：只有与本机已记录的绑定锚点（deviceId / 指纹）比对一致才为真。
+       没有锚点就是没有锚点，绝不返回 verified=true。 */
+    const seenDevice = String(identity.deviceId || '').toLowerCase();
+    const seenFingerprint = String(identity.fingerprint || '').toLowerCase();
+    const anchorDevice = String((opts.anchor && opts.anchor.deviceId) || '').toLowerCase();
+    const anchorFingerprint = String((opts.anchor && opts.anchor.fingerprint) || '').toLowerCase();
+    const verified = Boolean(
+      (anchorDevice && seenDevice && anchorDevice === seenDevice)
+      || (anchorFingerprint && seenFingerprint && anchorFingerprint === seenFingerprint)
+    );
+    const suspect = Boolean(seenDevice) || await looksLikeFnas(item.url);
     list.push({
       url: item.url,
       host: item.host,
@@ -575,6 +621,7 @@ async function discover(options) {
       protocol: item.scheme,
       label: `${item.host}:${item.port}`,
       verified,
+      suspect,
       fingerprint: identity.fingerprint || '',
       deviceId: identity.deviceId || '',
       deviceSign: identity.sign || '',
@@ -584,6 +631,7 @@ async function discover(options) {
 
   list.sort((left, right) => {
     if (left.verified !== right.verified) return left.verified ? -1 : 1;
+    if (left.suspect !== right.suspect) return left.suspect ? -1 : 1;
     if (left.protocol !== right.protocol) return left.protocol === 'https' ? -1 : 1;
     return left.host.localeCompare(right.host, undefined, { numeric: true });
   });
@@ -668,7 +716,9 @@ async function autoBind(server, options) {
     return out;
   }
   const list = await discover({ force: Boolean(opts.force) });
-  const fnas = list.filter((item) => item && item.verified && item.protocol === 'https' && (item.deviceId || item.fingerprint));
+  /* 3.7.0 BUG-NET-7：这里只是"把可能是飞牛的机器列出来"，用 suspect 而不是 verified，
+     是否属于本用户由后面的硬件 UUID / 用户确认决定 */
+  const fnas = list.filter((item) => item && item.suspect && item.protocol === 'https' && (item.deviceId || item.fingerprint));
   /* 同一台 NAS 可能开了不止一个 HTTPS 入口：按设备标识合并，避免把一台机器算成两台 */
   const seenDevice = new Set();
   const unique = [];
@@ -713,13 +763,21 @@ async function autoBind(server, options) {
   if (chosen) {
     out.matchedBy = 'hwid';
   } else {
-    /* 硬件判据失效（UUID 读不到 / FN 通道不可达）：退回唯一设备判据 */
+    /* 硬件判据失效（UUID 读不到 / FN 通道不可达）时，原来「本网段只有一台飞牛」
+       就直接自动绑定，等于把用户的 NAS 归属交给邻居家的设备猜——公司网、合租房里
+       扫到的唯一一台基本都是别人的机器。3.7.0 BUG-NET-1：这里只把候选交出去，
+       由用户在看到设备标识/指纹后显式确认，绝不自动写盘。 */
     if (unique.length > 1) {
       out.reason = 'ambiguous';
       return out;
     }
-    chosen = unique[0];
-    out.matchedBy = 'unique';
+    out.reason = 'needs-confirm';
+    out.lanUrl = unique[0].url;
+    out.fingerprint = unique[0].fingerprint || '';
+    out.deviceId = unique[0].deviceId || '';
+    out.deviceSign = unique[0].deviceSign || '';
+    out.matchedBy = 'none';
+    return out;
   }
   out.ok = true;
   out.reason = 'auto';

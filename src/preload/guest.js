@@ -117,6 +117,17 @@ if (isTopFrame) {
         const result = await ipcRenderer.invoke('vault:active');
         const value = (result && result.value) || {};
         if (!value.username && !value.password) return;
+        /* 3.7.0 BUG-SEC-1：自动填充前必须确认当前页面就是活动服务器本身。
+           访客页里被嵌入的第三方页面也会执行本 preload，仅凭"能拿到凭据"就填，
+           等于把 NAS 账号密码交给任意站点 */
+        const expected = String((result && result.origin) || '');
+        const allowed = Array.isArray(result && result.origins) ? result.origins.map(String) : [];
+        let actual = '';
+        try {
+          actual = window.location.origin;
+        } catch (err) { actual = ''; }
+        /* 3.7.0 BUG-SEC-1：活动设备可能同时有公网/内网两个 origin，命中任意一个即可 */
+        if (!actual || (expected !== actual && allowed.indexOf(actual) < 0)) return;
         creds = value;
       } catch (err) {
         return;
@@ -169,12 +180,24 @@ if (isTopFrame) {
 
   /* 播放设置由主进程同步：alwaysUseMpv 决定「一开播就接管」还是「出问题才接管」 */
   let mpvSettings = { alwaysUseMpv: false, mpvEnabled: true, sniffFallback: true, titlebarMode: 'off' };
+  /* 3.7.0 BUG-REN-4：改用异步 invoke 拉取初始设置。原 sendSync 是同步阻塞调用，
+     主进程在扫描/探测/写盘时会让渲染进程干等，直接卡住页面首帧。
+     先用默认档跑起来，异步结果回来后就地覆盖，行为与旧实现一致 */
+  let onMpvSettingsApplied = null;
+  const applyMpvSettings = (cfg) => {
+    if (cfg && typeof cfg === 'object') {
+      mpvSettings = Object.assign(mpvSettings, cfg);
+      /* 3.7.0 BUG-REN-4：异步设置到达后通知已注册的后续处理（如网页内标题栏补应用） */
+      if (typeof onMpvSettingsApplied === 'function') { try { onMpvSettingsApplied(); } catch (err) { /* ignore */ } }
+    }
+  };
   try {
-    const initial = ipcRenderer.sendSync('guest:config-sync');
-    if (initial && typeof initial === 'object') mpvSettings = Object.assign(mpvSettings, initial);
-  } catch (err) { /* 主进程未就绪时按默认档处理 */ }
+    Promise.resolve(ipcRenderer.invoke('guest:config-get'))
+      .then(applyMpvSettings)
+      .catch(() => { /* 主进程未就绪时保持默认档 */ });
+  } catch (err) { /* 通道不可用时保持默认档 */ }
   ipcRenderer.on('guest:mpv-config', (event, cfg) => {
-    if (cfg && typeof cfg === 'object') mpvSettings = Object.assign(mpvSettings, cfg);
+    applyMpvSettings(cfg);
   });
 
   const measure = (el) => {
@@ -290,6 +313,14 @@ if (isTopFrame) {
   /* ---------------- P1-4 网页内标题栏接管（默认关闭） ---------------- */
   try {
     require('./titlebar').install(mpvSettings);
+    /* 3.7.0 BUG-REN-4：设置改为异步拉取后，初始渲染时 titlebarMode 可能还是默认档，
+       拿到真实设置后补一次 apply，避免网页内标题栏要等用户改一次设置才生效 */
+    onMpvSettingsApplied = () => {
+      if (mpvSettings.titlebarMode) require('./titlebar').apply(mpvSettings.titlebarMode);
+    };
+    if (mpvSettings.titlebarMode && mpvSettings.titlebarMode !== 'off') {
+      try { onMpvSettingsApplied(); } catch (err) { /* ignore */ }
+    }
     ipcRenderer.on('app:titlebar-changed', (event, mode) => {
       try { require('./titlebar').apply(mode); } catch (err) { /* ignore */ }
     });

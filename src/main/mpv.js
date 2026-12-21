@@ -121,15 +121,17 @@ function play(input) {
 }
 
 // 应用内嵌入播放：以宿主窗口的视频区矩形为准，把 mpv 原生窗口贴合覆盖上去
-function embed(hostWin, payload) {
+async function embed(hostWin, payload) {
   const input = payload || {};
   if (!hostWin || hostWin.isDestroyed()) return { ok: false, error: '宿主窗口不可用' };
   if (!input.url) return { ok: false, error: '缺少播放地址' };
   syncCustomExe();
+  const cfg = settings();
+  /* 3.7.0 BUG-MPV-16：必须先判开关再关旧实例——MPV 已在设置里关闭时，
+     原实现会先把正在播放的实例杀掉、再返回"已关闭"，等于"关开关顺手把画面停了" */
+  if (cfg.mpvEnabled === false) return { ok: false, error: 'MPV 播放已在设置中关闭' };
   /* 切换媒体导致的关闭不算用户主动关窗，不进入免打扰名单 */
   closeEmbed('switch');
-  const cfg = settings();
-  if (cfg.mpvEnabled === false) return { ok: false, error: 'MPV 播放已在设置中关闭' };
   try {
     embedded = new MpvSurface(hostWin, input.rect || null, {
       standalone: false,
@@ -148,7 +150,10 @@ function embed(hostWin, payload) {
     if (input.cookie) headers.Cookie = input.cookie;
     if (input.referer) headers.Referer = input.referer;
     if (input.userAgent) headers['User-Agent'] = input.userAgent;
-    const r = embedded.play(input.url, Object.keys(headers).length ? headers : null, {
+    /* 3.7.0 BUG-MPV-2：play() 是异步的，必须 await 成具体结果再返回。
+       原实现把 Promise 直接塞进返回值，经 IPC 序列化后前端拿到的是空对象 {}，
+       播放失败也永远没人处理（Promise 内部 rejection 无人接） */
+    const r = await embedded.play(input.url, Object.keys(headers).length ? headers : null, {
       title: input.title || '飞牛 NAS',
       isLive: !!input.isLive,
       hwDecode: cfg.mpvHwDecode || 'auto',
@@ -157,8 +162,12 @@ function embed(hostWin, payload) {
     logger.info('embed.start', { host: embeddedOwner });
     return { ok: true, result: r, builtin: !cfg.mpvPath };
   } catch (err) {
-    embedded = null;
     const msg = String(err && err.message || err);
+    /* 3.7.0 BUG-MPV-3：异常分支必须销毁已创建的实例——原实现只把 embedded 置 null，
+       泄漏 MpvSurface 的全部监听、定时器和一个仍在运行的 mpv 子进程 */
+    try { if (embedded) embedded.destroy(); } catch (_) {}
+    embedded = null;
+    try { currentEmbedUrl = ''; embeddedOwner = 0; } catch (_) {}
     logger.warn('embed.fail', { err: msg });
     return { ok: false, error: msg };
   }

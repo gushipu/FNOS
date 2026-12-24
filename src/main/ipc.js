@@ -105,6 +105,8 @@ const SETTINGS_PATCH_KEYS = new Set([
   'autoStart', 'keepLogin', 'lanPrefer',
   'mpvEnabled', 'alwaysUseMpv', 'mpvPath', 'mpvEmbed', 'mpvExtraArgs', 'mpvHwDecode',
   'mpvCache', 'mpvHelper', 'sniffMedia', 'sniffFallback',
+  /* 3.7.1 BUG-SEC-3A：媒体域 Cookie 白名单必须能从设置页保存 */
+  'mediaCookieHosts',
   'liveEnabled', 'livePlaylist', 'liveLastChannel', 'liveEpgUrl', 'liveLine',
   'maxConcurrentDownloads', 'lockEnabled', 'lockOnStart', 'lockIdleMinutes',
   'bossKeyEnabled', 'bossKey', 'shortcuts', 'appShortcuts', 'autoCheckUpdate', 'lastUpdateCheck'
@@ -1868,6 +1870,9 @@ function register() {
 
   ipcMain.handle('mpv:play', async (event, payload) => {
     const input = payload || {};
+    /* 3.7.1 BUG-MPV-ARG：外部播放地址先做统一校验，非法地址直接拒绝，
+       校验实现只有 mpv.isSafePlayUrl 一处，避免与 mpv-player 内部判定不一致 */
+    if (!mpv.isSafePlayUrl(input.url)) return { ok: false, error: '播放地址不合法' };
     const ses = event.sender ? event.sender.session : null;
     const cookie = input.url ? await media.cookieFor(ses, input.url) : '';
     return mpv.play({ ...input, cookie: input.cookie || cookie });

@@ -46,6 +46,8 @@ const DEFAULTS = {
     mpvPath: '',
     mpvEmbed: true,
     mpvExtraArgs: '',
+    /* 3.7.1 BUG-SEC-3A：允许携带 Cookie 的媒体域，逗号或换行分隔，留空表示不放行第三方域名 */
+    mediaCookieHosts: '',
     mpvHwDecode: 'auto',
     mpvCache: 'smooth',
     mpvHelper: true,

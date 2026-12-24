@@ -190,6 +190,15 @@ async function renderPlayback() {
       await patchSettings({ mpvExtraArgs: value });
     }, '260px')
   ));
+  /* 3.7.1 BUG-SEC-3A：可配置的媒体域 Cookie 白名单，留空即不向任何第三方域名带 Cookie */
+  host.appendChild(makeRow(
+    '允许携带 Cookie 的媒体域（逗号分隔，可留空）',
+    '第三方 CDN 播放需要带上登录态时填写，改完需重新播放生效',
+    makeInput(currentSettings.mediaCookieHosts || '', '例如 cdn.example.com, media.example.com', async (value) => {
+      await patchSettings({ mediaCookieHosts: value });
+      flash(statusLine, '已保存，需重新播放生效', 'ok');
+    }, '260px')
+  ));
 
   host.appendChild(makeRow(
     '嗅探页面媒体',

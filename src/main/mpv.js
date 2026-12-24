@@ -238,5 +238,7 @@ module.exports = {
   closeEmbed,
   killAll,
   shouldSuppress,
-  mediaKey
+  mediaKey,
+  /* 3.7.1 BUG-MPV-ARG：地址校验由门面透出，IPC 层直接复用 mpv-player 的唯一实现 */
+  isSafePlayUrl: player.isSafePlayUrl
 };

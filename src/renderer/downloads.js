@@ -17,6 +17,8 @@ const STATE_TEXT = {
   completed: '已完成',
   interrupted: '已中断',
   cancelled: '已取消',
+  /* 3.7.1 BUG-DL-TEXT：失败态此前没有中文文案，表格里直接露出英文 error */
+  error: '下载失败',
   pending: '等待中'
 };
 
@@ -82,7 +84,8 @@ function renderRows(rows) {
     const stateTd = document.createElement('td');
     const tag = document.createElement('span');
     tag.className = `state-tag ${row.state || ''}`;
-    tag.textContent = STATE_TEXT[row.state] || row.state || '未知';
+    /* 3.7.1 BUG-DL-TEXT：未收录的状态一律显示中文占位，不再把英文状态名直接铺到界面上 */
+    tag.textContent = STATE_TEXT[row.state] || '未知';
     stateTd.appendChild(tag);
 
     const progressTd = document.createElement('td');

@@ -143,8 +143,36 @@ function clear() {
    "任意域名换 Cookie" 的通道（配合 ssrf 或恶意页面就能把登录态外送）。
    现在只允许两类目标：
    1) 活动服务器本身及其同域子域（NAS 的 url / lanUrl）；
-   2) 显式登记的已知媒体域（官方 CDN 等），由 KNOWN_MEDIA_HOSTS 维护。 */
-const KNOWN_MEDIA_HOSTS = new Set();
+   2) 显式登记的已知媒体域（官方 CDN 等），由设置项 mediaCookieHosts 维护（3.7.1 BUG-SEC-3A 起可配置）。 */
+/* 3.7.1 BUG-SEC-3A：白名单此前是空 Set 且没有任何填充点，导致第三方 CDN 播放一律取不到 Cookie。
+   现改为从设置项 mediaCookieHosts 读取（逗号或换行分隔的域名字符串）。 */
+function normalizeMediaHost(raw) {
+  let text = String(raw || '').trim().toLowerCase();
+  if (!text) return '';
+  text = text.replace(/^[a-z][a-z0-9+.-]*:\/\//, ''); /* 剥协议 */
+  text = text.split('/')[0].split('?')[0].split('#')[0]; /* 剥路径、查询、锚点 */
+  text = text.replace(/:\d+$/, ''); /* 剥端口 */
+  text = text.replace(/^\.+/, '').replace(/\.+$/, ''); /* 剥首尾点 */
+  if (!text) return '';
+  /* 只保留形如域名或 IP 的合法值，避免任意字符串进入白名单比较 */
+  if (!/^[a-z0-9][a-z0-9._-]*\.[a-z0-9._-]+$/.test(text)) return '';
+  return text;
+}
+
+/* 每次调用现读设置：条目数量极少，省掉缓存失效逻辑，设置改完即生效 */
+function mediaCookieHosts() {
+  let raw = '';
+  try {
+    const settings = require('./store').getSettings() || {};
+    raw = settings.mediaCookieHosts;
+  } catch (err) { /* store 不可用时按"空白名单"处理 */ }
+  const out = new Set();
+  for (const piece of String(raw || '').split(/[,\n;]/)) {
+    const host = normalizeMediaHost(piece);
+    if (host) out.add(host);
+  }
+  return out;
+}
 
 function hostOf(url) {
   try {
@@ -154,15 +182,8 @@ function hostOf(url) {
   }
 }
 
-/* 取可注册域近似值（最后两段），用于允许 NAS 主机的同级子域 */
-function apexOf(host) {
-  const parts = String(host || '').split('.').filter(Boolean);
-  if (parts.length <= 2) return parts.join('.');
-  return parts.slice(-2).join('.');
-}
-
 /* 3.7.0 BUG-SEC-3：IP 字面量没有"可注册域"，拿最后两段比较会让 192.168.1.5 与任意 x.1.5 互通，
-   因此 IP 目标只允许精确相等，不参与 apex 放宽 */
+   因此 IP 目标只允许精确相等，也不再参与任何子域/注册域放宽 */
 function isIpLiteral(host) {
   const raw = String(host || '');
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(raw)) return true;
@@ -184,14 +205,17 @@ function activeHosts() {
 function cookieAllowed(url) {
   const host = hostOf(url);
   if (!host) return false;
-  if (KNOWN_MEDIA_HOSTS.has(host)) return true;
+  /* 3.7.1 BUG-SEC-3A：显式登记的媒体域改为读设置项，改完设置无需重启即生效 */
+  if (mediaCookieHosts().has(host)) return true;
   const hosts = activeHosts();
   if (!hosts.size) return false;
   for (const target of hosts) {
     if (host === target) return true;
     if (isIpLiteral(target) || isIpLiteral(host)) continue;
     if (host.endsWith('.' + target)) return true;
-    if (apexOf(host) === apexOf(target)) return true;
+    /* 3.7.1 BUG-SEC-3B：删除"同注册域即放行"的 apex 放宽。
+       此前 host 与活动服务器最后两段相同（共享 DDNS 后缀）就放行，
+       同后缀下的第三方主机也能拿到 NAS 的 Cookie；现在只认精确相等与子域。 */
   }
   return false;
 }

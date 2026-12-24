@@ -44,12 +44,39 @@ function prune() {
 /* 3.7.0 BUG-STO-1：写日志的流必须自己吃掉 error 事件。
    Node 对没有 error 监听的流会直接抛出，磁盘满/目录被安全软件锁定都会把主进程打死，
    而"写日志"本身成了崩溃源，故障现场反而留不下证据。 */
+function fallbackLogDir() {
+  return path.join(os.tmpdir(), 'fnos-logs');
+}
+
 function openStream(dirPath, name) {
   const next = fs.createWriteStream(path.join(dirPath, name), { flags: 'a' });
-  next.on('error', () => {
+  next.on('error', (err) => {
     if (stream === next) {
       current = '';
       stream = null;
+    }
+    /* 3.7.1 BUG-LOG-ERR：此前这里只把 current/stream 清空，既不告警也不重建，
+       磁盘写满或日志目录被安全软件锁定后文件日志会静默丢失，故障现场什么都留不下。
+       现在先打一条告警（此时只能走控制台，写流已经不可用），再尝试切到备用目录重建写流；
+       备用目录同样失败时保留告警，绝不静默吞掉。 */
+    const reason = (err && err.message) ? err.message : String(err || '未知错误');
+    console.warn(`[logger] 日志写流异常（${dirPath}）：${reason}`);
+    if (dirPath === fallbackLogDir()) {
+      console.warn('[logger] 备用日志目录同样写入失败，后续日志仅输出到控制台');
+      return;
+    }
+    try {
+      const alt = fallbackLogDir();
+      fs.mkdirSync(alt, { recursive: true });
+      fs.accessSync(alt, fs.constants.W_OK);
+      logDir = alt;
+      current = name;
+      stream = openStream(alt, name);
+      console.warn(`[logger] 已切换到备用日志目录继续记录：${alt}`);
+    } catch (err2) {
+      current = '';
+      stream = null;
+      console.warn(`[logger] 备用日志目录不可写（${(err2 && err2.message) ? err2.message : String(err2)}），后续日志仅输出到控制台`);
     }
   });
   return next;
@@ -73,7 +100,7 @@ function ensure(date) {
     if (fallbackUsed) return;
     fallbackUsed = true;
     try {
-      logDir = path.join(os.tmpdir(), 'fnos-logs');
+      logDir = fallbackLogDir();
       fs.mkdirSync(logDir, { recursive: true });
       current = name;
       stream = openStream(logDir, name);

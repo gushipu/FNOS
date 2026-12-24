@@ -2187,8 +2187,32 @@ function getEmbeddedPlayer() {
 }
 
 // ---------- 外部独立窗口播放（保留：直播/快捷场景）----------
+/* 3.7.1 BUG-MPV-ARG：播放地址会作为位置参数直接交给 mpv，且不加 -- 终结符
+   （旧版 mpv 对 -- 的处理不一致，加了反而不兼容），因此必须以 - 开头就拒绝，
+   否则 address 形如 --script=xxx 的字符串会被 mpv 当成选项执行，形成选项注入面。
+   该校验同时被 IPC 层复用，保证两处判定完全一致。 */
+const PLAY_URL_PROTOCOLS = new Set(['http:', 'https:', 'rtsp:', 'rtmp:', 'rtmps:', 'file:']);
+function isSafePlayUrl(url) {
+  if (typeof url !== 'string') return false;
+  if (!url) return false;
+  /* 首尾空白说明调用方传入了拼接串，容易被拆成两个参数 */
+  if (url !== url.trim()) return false;
+  /* 换行、制表符与其它控制字符一律拒绝 */
+  if (/[\s\u0000-\u001f\u007f]/.test(url)) return false;
+  if (url.charAt(0) === '-') return false;
+  let parsed = null;
+  try {
+    parsed = new URL(url);
+  } catch (err) {
+    return false;
+  }
+  if (!parsed) return false;
+  return PLAY_URL_PROTOCOLS.has(String(parsed.protocol || '').toLowerCase());
+}
 let _externalProc = null;
 function openMpv(url, headers, options = {}) {
+  /* 3.7.1 BUG-MPV-ARG：先校验地址再动任何资源，非法地址不打断正在播放的外部进程 */
+  if (!isSafePlayUrl(url)) return { ok: false, reason: '播放地址不合法' };
   const exe = getMpvExe();
   if (!exe) return { ok: false, reason: mpvMissingReason() };
   try {
@@ -2288,6 +2312,7 @@ module.exports = {
   rescanMpv,
   mpvMissingReason,
   openMpv,
+  isSafePlayUrl,
   getEmbeddedPlayer,
   buildCacheArgs,
   hwDecodeArgs,
